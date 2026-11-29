@@ -153,8 +153,7 @@ static void parse_log_env() {
     }
 }
 
-static LONG WINAPI on_fault(EXCEPTION_POINTERS *ep) {
-    auto *er = ep->ExceptionRecord;
+[[noreturn]] static void fatal_exit(EXCEPTION_RECORD *er) {
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
         uintptr_t host = (uintptr_t)er->ExceptionInformation[1];
         uintptr_t base = (uintptr_t)g_mem;
@@ -164,12 +163,28 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *ep) {
         else
             fprintf(stderr, "FATAL: host access violation at %p\n", (void *)host);
     } else {
-        fprintf(stderr, "FATAL: exception %08lX\n", er->ExceptionCode);
+        fprintf(stderr, "FATAL: exception %08lX at %p\n", er->ExceptionCode, er->ExceptionAddress);
     }
     dump_trace();
     fflush(stderr);
     ExitProcess(2);
 }
+
+/* A vectored handler sees every exception when it is raised, before anyone can handle it:
+ * C++ exceptions (E06D7363) and others that Windows, SDL or a driver throw and catch
+ * themselves too (shutting SDL down threw one, so every quit "crashed"). It only takes guest
+ * memory faults, which the recompiled code never recovers from, while the guest trace is
+ * fresh; anything else goes on to whoever handles it, and on_unhandled reports the rest. */
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *ep) {
+    auto *er = ep->ExceptionRecord;
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        uintptr_t host = (uintptr_t)er->ExceptionInformation[1], base = (uintptr_t)g_mem;
+        if (host >= base && host < base + 0x100000000ull) fatal_exit(er);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG WINAPI on_unhandled(EXCEPTION_POINTERS *ep) { fatal_exit(ep->ExceptionRecord); }
 
 }  // namespace pt
 
@@ -180,6 +195,7 @@ int main(int argc, char **argv) {
     (void)argv;
     parse_log_env();
     AddVectoredExceptionHandler(1, on_fault);
+    SetUnhandledExceptionFilter(on_unhandled);
     mem_init();
     logf(LOG_HLE | LOG_UNIMPL, "game data: %s\n", data_root().c_str());
     vfs::init();
