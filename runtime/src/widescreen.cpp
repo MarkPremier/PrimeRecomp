@@ -109,7 +109,7 @@ void dest_frame(int size, int16_t &top, int16_t &left, int16_t &bottom, int16_t 
 }
 
 /* copy the GWorld's columns outside the 640-wide window into the host's sides */
-void capture_sides() {
+void capture_sides(bool mac_copy = true) {   /* mac_copy: this frame also refreshes the Mac screen copy */
     g_captured = false;
     g_hi_captured = false;
     int size = (int16_t)ld16(kScreenMode);
@@ -147,15 +147,13 @@ void capture_sides() {
         return 0xFF000000u | (uint32_t)mr[p[4 * gx + 1]] << 16 | (uint32_t)mg[p[4 * gx + 2]] << 8 | mb[p[4 * gx + 3]];
     };
     if (hi) {
-        /* the whole view at full size for the host (its guest pixels; the host converts them as
-         * it presents); the sides, shown under dialogs, sample it as the copy on the Mac screen does */
-        int bpp = s.depth / 8;
-        uint8_t *out = host::hires_frame(sw, sh, s.depth);
-        for (int y = 0; y < sh; y++)
-            memcpy(out + (size_t)y * sw * bpp, g_mem + s.base + (uint32_t)y * s.row_bytes, (size_t)sw * bpp);
+        /* the host presents the world bitmap itself (read and converted at each present); the
+         * sides, shown only under dialogs, sample it as the copy on the Mac screen does, on the
+         * frames that make that copy */
+        host::set_hires_source(s.base, sw, sh, s.row_bytes, s.depth);
         g_hi_captured = true;
         int fw = right - left, fh = bottom - top;
-        if (e) {
+        if (e && mac_copy) {
             for (int y = 0; y < 480; y++) {
                 uint32_t *row = host::side_row(y);
                 int gy = (int)((int64_t)(y - top) * sh / fh);
@@ -261,12 +259,42 @@ extern "C" int pt_hook_init_view_data(PPCContext *c) {
 /* update_screen(): the world is about to be copied to the window, which presents it; take the
  * columns beside it first so they show in the same frame (after, they lagged a frame and the
  * view broke at the join while moving) */
+namespace {
+/* At high resolution the host shows the world bitmap itself; the Mac screen's shrunk copy of
+ * it (update_screen's CopyBits) is seen only under a dialog or once the game stops presenting,
+ * so it is made every 4th frame, and fresh before the game shades or blacks out the view. */
+constexpr int kMacCopyEvery = 4;
+bool g_mac_stale = false;
+
+bool hires_now() { return game_state() == kGameInProgress && hires((int16_t)ld16(kScreenMode)); }
+
+void refresh_mac_copy(PPCContext *c) {
+    if (!g_mac_stale) return;
+    uint32_t saved[8];
+    for (int i = 0; i < 8; i++) saved[i] = c->r[3 + i];
+    uint32_t lr = c->lr;
+    capture_sides(true);
+    fn_01041A24_orig(c);
+    for (int i = 0; i < 8; i++) c->r[3 + i] = saved[i];
+    c->lr = lr;
+    g_mac_stale = false;
+}
+}  // namespace
+
 extern "C" int pt_hook_update_screen(PPCContext *c) {
     using clk = std::chrono::steady_clock;
+    static unsigned frame = 0;
+    bool mac_copy = !hires_now() || ++frame % kMacCopyEvery == 0;
     auto t0 = clk::now();
-    capture_sides();
+    capture_sides(mac_copy);
     auto t1 = clk::now();
-    fn_01041A24_orig(c);
+    if (g_hi_captured && !mac_copy) {
+        host::present(true);   /* what the CopyBits to the screen would have triggered */
+        g_mac_stale = true;
+    } else {
+        fn_01041A24_orig(c);
+        g_mac_stale = false;
+    }
     auto t2 = clk::now();
     if (g_hi_captured) {   /* PT_LOG=gfx: what high resolution costs besides drawing */
         static double cap = 0, copy = 0;
@@ -274,7 +302,12 @@ extern "C" int pt_hook_update_screen(PPCContext *c) {
         cap += std::chrono::duration<double, std::milli>(t1 - t0).count();
         copy += std::chrono::duration<double, std::milli>(t2 - t1).count();
         if (++n == 600) {
-            logf(LOG_GFX, "hires: capture %.2f ms, update_screen %.2f ms (the shrunk copy and the present it triggers; mean of %d)\n", cap / n, copy / n, n);
+            double mac = 0, conv = 0, upload = 0, pres = 0;
+            host::hires_stats(mac, conv, upload, pres);
+            logf(LOG_GFX,
+                 "hires: capture %.2f ms, update_screen %.2f ms = shrunk copy (1 frame in %d) %.2f + Mac screen %.2f + "
+                 "convert %.2f + upload %.2f + present call %.2f (mean of %d)\n",
+                 cap / n, copy / n, kMacCopyEvery, copy / n - (mac + conv + upload + pres), mac, conv, upload, pres, n);
             cap = copy = 0;
             n = 0;
         }
@@ -283,12 +316,14 @@ extern "C" int pt_hook_update_screen(PPCContext *c) {
 }
 
 extern "C" int pt_hook_darken_world_window(PPCContext *c) {
+    refresh_mac_copy(c);
     fn_0103EF64_orig(c);
     shade_sides(false);
     return 1;
 }
 
 extern "C" int pt_hook_blackout_world_window(PPCContext *c) {
+    refresh_mac_copy(c);
     fn_01040D64_orig(c);
     shade_sides(true);
     return 1;

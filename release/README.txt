@@ -93,13 +93,15 @@ draws extra frames in between (up to your display's refresh rate) with the
 camera, doors, lifts, monsters and other moving things blended between
 updates, as Aleph One does, so everything moves smoothly. Preferences >
 Graphics > Smooth Motion switches between this and the original 30 frames per
-second.
+second. Smooth Weapon (beside it) does the same for the weapon in your hand:
+raising, lowering, recoil and the walking bob; untick it for the original
+30-a-second weapon. Firing animations keep the original game's speed either way.
 
 Widescreen: on a wide monitor the 3D view is widened to fill it (you see
 more to the sides; the middle looks exactly as before). Menus, dialogs and
 the control panel stay 4:3 in the middle. It works with Window Size "Full
-Screen" and "100%" at high resolution; the widest is about 2:1, so an
-ultrawide monitor keeps narrow bars. Preferences > Graphics > Widescreen
+Screen" and "100%" at high resolution; the widest is about 2.67:1, so 21:9
+ultrawide monitors are filled (wider ones keep bars). Preferences > Graphics > Widescreen
 switches between this and the original 4:3 (widescreen in primetarget.ini).
 
 High resolution (experimental): Preferences > Graphics > Window Size has
@@ -124,6 +126,8 @@ of a line to change that option:
     original_mouse = 1      the original game's key-press mouse
     interpolate = 0         the original 30 frames per second (also the
                             Smooth Motion checkbox in Preferences > Graphics)
+    smooth_weapon = 0       the weapon in hand moves 30 times a second (also
+                            the Smooth Weapon checkbox)
     max_fps = 60            cap the frame rate (default: the display's)
     vsync = 0               don't wait for the display's refresh (may tear)
     widescreen = 0          the original 4:3 view (or a shape, e.g. 16:9;

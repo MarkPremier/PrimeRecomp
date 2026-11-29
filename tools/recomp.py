@@ -85,6 +85,7 @@ HOOKS = {
         0x01009E08: 'pt_hook_save_level',
         0x01031AD4: 'pt_hook_update_view_data',  # interp.cpp: pitch between whole angles
         0x0103E2D4: 'pt_hook_prelandscape',      # interp.cpp: the sky turns between whole angles
+        0x01049D2C: 'pt_hook_weapon_display',    # interp.cpp: weapon animations once a tick; Smooth Weapon
     },
 }
 

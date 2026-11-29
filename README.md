@@ -170,7 +170,12 @@ draws the extra frames: the blended camera (polygon found with the engine's
 (`fn_010403D8_orig`) with the blended camera briefly in the player record, so it
 fits the same sequence. Game state is otherwise unchanged. Presents wait for
 vsync. Mouse turning is not blended but extrapolated from the turns already
-sent (so it adds no lag); a move faster than half a world unit a tick (Aleph
+sent (so it adds no lag). Frames read the mouse unrounded (`peek_mouse_delta_exact`:
+whole guest pixels were whole angles, so a slow pan stood still and then jumped)
+and as it stood one report interval ago, interpolated between reports timed as
+they arrive (a 125 Hz mouse gave a 144 Hz display 0, 1 or 2 reports a frame);
+the wait before a frame keeps taking events so the reports are timed. A move
+faster than half a world unit a tick (Aleph
 One's limit) restarts the history. The world is blended too, as in Aleph One's
 `interpolated_world.cpp`: each tick also snapshots polygon floor/ceiling heights
 (polygons at [0x11444A4], 0x84 bytes, +0x30/+0x32), the lines' adjacent
@@ -202,14 +207,26 @@ Frames between ticks start their drawing time ahead of their refresh, a tick's
 frame waits for its slot (at most k refreshes; the world has already run), and
 every frame is blended for the refresh it is shown at. `PT_FRAMELOG` writes one
 line per frame (moment, present time, camera, facing with its fraction, k,
-drawing time). The in-game switch is a "Smooth Motion" checkbox the
+drawing time, and the weapon's first item as drawn). The in-game switch is a "Smooth Motion" checkbox the
 runtime adds to the Graphics pane (DITL 4001, `patch_ditl` in `dialogs.cpp`);
 the dialog code handles it itself and saves `interpolate` on OK.
 
+The weapon in hand: drawing it moves animations on, a frame per call
+(`update_automatic_sequence` steps an automatic weapon's firing sequence,
+`get_shell_casing_display_data` spins the casings). On the Mac that was once a
+tick; with frames between ticks they ran several times too fast. A hook on
+`get_weapon_display_information` puts the player's weapon data back (312
+bytes at the TOC-28932 table, `current_player_index` × 312) after the calls
+from frames between ticks. "Smooth Weapon" (`smooth_weapon`, a third checkbox)
+also blends each item's vertical/horizontal position (+4/+8, fixed) between the
+items as each tick left them (read with the tick's own state before its frame is
+drawn), when an item matches across both ticks and hasn't jumped, as Aleph One
+does: raising, lowering, recoil and the bob move every frame.
+
 **Widescreen** (`runtime/src/widescreen.cpp`). The Mac screen stays 640x480;
 the host presents extra columns either side (`widescreen`: the monitor's shape
-by default, at most 1000 wide: the renderer's tables held 1024 columns before
-the high-resolution patches below, and wider shapes are untested). For Window Size Full Screen and
+by default, at most 1280 wide, 2.67:1, which fills 21:9 monitors; the
+renderer's tables hold 4096 columns since the high-resolution patches below). For Window Size Full Screen and
 100% at high resolution a hook widens `calculate_destination_frame`'s rectangle
 by those columns; the world GWorld, the view's `screen_width` and the renderer
 follow. `update_screen`'s CopyBits to the window clips to the middle, and a hook
@@ -231,17 +248,21 @@ bitmap header, 480 row pointers. (The `== 1024` compares in the landscape and
 pretexture code test texture sizes, not the screen.) With `hires = N` and Window
 Size Full Screen, `calculate_destination_frame` gives the callers that size the
 world GWorld and the view an N-line frame as wide as the presented shape
-(1917x1080 at 16:9, 3000x1440 at the widescreen limit; the sky's scale follows
+(1917x1080 at 16:9, 3438x1440 at 2.39:1; the sky's scale follows
 the view's cone, so it matches 480 at the same shape); the callers that place the world on the Mac screen
 (`update_screen`, `darken`/`validate`/`blackout_world_window`) keep the 640x480
 one, so `update_screen`'s CopyBits shrinks the world onto the Mac screen (a
 same-format nearest-pixel fast path) for dialogs over the game. The game makes
 `standard_screen_width` twice the height, so the view hook's 640-column
-reference becomes 640 x N/480 and its scale N/480 times the original's. A hook
-copies the GWorld's pixels to the host just before, which presents them, through
-the display's colours at present time (so fades show), instead of the Mac screen
-while a game is in progress and no dialog has shaded it. Cost at 1080, 32 bits:
-about 10 ms a frame (~100 fps; 480 holds 144). In the game it is chosen from
+reference becomes 640 x N/480 and its scale N/480 times the original's. While a
+game is in progress and no dialog has shaded it the host presents the world
+GWorld itself (`set_hires_source`), read at each present and converted through
+the display's colours then (so fades show) straight into the locked texture; at
+32 bits with no fade running that is a byte swap, 16 pixels at a time (SSSE3).
+The shrunk copy on the Mac screen is only seen under a dialog, so
+`update_screen`'s CopyBits runs every 4th frame (the others present directly),
+and `darken`/`blackout_world_window` refresh it first. At 3438x1440 this costs
+about 2 ms a frame besides drawing (7 ms before). In the game it is chosen from
 Window Size: `patch_menu` (`dialogs.cpp`) appends "Full Screen 1080p" and
 "Full Screen 1440p" to MENU 2001 (the pop-up is widened 25 pixels for them).
 The game only sees Full Screen: `GetControlValue` on that pop-up reads 1 for
@@ -285,7 +306,7 @@ freeze the game. Crash reports print the guest registers.
 | `PT_WATCH` | comma list of guest function names to log on entry (with r3–r6 and LR) |
 | `PT_SHOT_DIR` | write a BMP screenshot every 2 s (plus palette statistics) |
 | `PT_RUN_SECONDS` | exit after N seconds (and report fatal errors on stderr only) |
-| `PT_INPUT` | scripted input: `"ms op args; ..."` with `move X Y`, `nudge DX DY` (relative motion, for mouse look), `click X Y`, `down`, `up`, `key NAME`, `hold NAME`, `release NAME` (names: letters, `kp0`–`kp9`, arrows, `return`, `space`, `shift`, `ctrl`, `option`, `cmd`) |
+| `PT_INPUT` | scripted input: `"ms op args; ..."` with `move X Y`, `nudge DX DY` (relative motion in guest pixels, for mouse look), `raw DX DY` (raw mouse counts), `click X Y`, `down`, `up`, `key NAME`, `hold NAME`, `release NAME` (names: letters, `kp0`–`kp9`, arrows, `return`, `space`, `shift`, `ctrl`, `option`, `cmd`) |
 | `PT_AUDIO_DUMP` | raw 44.1 kHz stereo s16 capture of the mixer output |
 
 On a crash the runtime prints the faulting guest address and the last 32

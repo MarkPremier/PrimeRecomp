@@ -110,6 +110,7 @@ struct YawPatch {
     }
 };
 YawPatch g_yaw_patch;
+int32_t g_weapon_v = 0, g_weapon_h = 0;   /* for PT_FRAMELOG: the weapon's first item as drawn */
 int32_t g_last_dtan = 0;        /* for PT_FRAMELOG: the vertical shift the last frame drew with */
 bool g_have = false;
 clock_type::time_point g_tick_time, g_last_frame;
@@ -411,8 +412,9 @@ Camera read_camera() {
 void frame_log(char kind, clock_type::time_point at, const Camera &cam) {
     static FILE *f = [] { const char *p = getenv("PT_FRAMELOG"); return p ? fopen(p, "w") : nullptr; }();
     if (!f) return;
-    fprintf(f, "%c %.5f %.5f %d %d %d %d %u %d %d %.3f %d %.2f\n", kind, seconds(at), seconds(clock_type::now()), cam.x,
-            cam.y, cam.yaw, cam.pitch, g_cur.tick, cam.step, g_last_dtan, cam.yawf, g_pacer.k, g_pacer.cost * 1000);
+    fprintf(f, "%c %.5f %.5f %d %d %d %d %u %d %d %.3f %d %.2f %d %d\n", kind, seconds(at), seconds(clock_type::now()), cam.x,
+            cam.y, cam.yaw, cam.pitch, g_cur.tick, cam.step, g_last_dtan, cam.yawf, g_pacer.k, g_pacer.cost * 1000,
+            g_weapon_v, g_weapon_h);
 }
 
 int lerp(int a, int b, double t) { return a + (int)((b - a) * t + (b >= a ? 0.5 : -0.5)); }
@@ -448,6 +450,86 @@ void ensure_tvectors() {
     g_points = pt::sys_alloc(8);
 }
 
+/* ---------- the weapon in hand ----------
+ * get_weapon_display_information(short *count, struct weapon_display_information *data) gives
+ * one item a call (the weapon's parts, then shell casings): +0 collection, +2 shape, +4 / +8
+ * vertical / horizontal position (fixed, a fraction of the view), +12 / +14 their positioning
+ * modes. Drawing it also moves animations on: update_automatic_sequence steps an automatic
+ * weapon's firing sequence, get_shell_casing_display_data spins the casings, a frame a call. On
+ * the Mac that was once a tick; smooth-motion frames between ticks would run them several times
+ * as fast, so those (and the readings below) put the player's weapon data (312 bytes) back
+ * after. Smooth Weapon (option smooth_weapon) also blends the positions (raising, lowering,
+ * recoil, the bob) between the items as each tick left them, as Aleph One does. */
+constexpr int32_t kWeaponTablePtrOff = 28932, kCurrentPlayerIndexPtrOff = 30944;   /* TOC - */
+constexpr uint32_t kWeaponTableSize = 312, kGetWeaponDisplay = 0x01049D2C;
+
+struct WeaponItem {
+    int16_t coll, vmode, hmode;
+    int32_t v, h;
+};
+struct WeaponSnap {
+    uint32_t tick = 0xFFFFFFFFu;
+    std::vector<WeaponItem> items;
+};
+WeaponSnap g_wsnap[8];
+bool g_wsnapping = false;     /* reading the items for a tick */
+bool g_between = false;       /* drawing a frame between ticks */
+uint32_t g_wb_ta = 0, g_wb_tb = 0;   /* this frame's ticks either side, and how far between */
+double g_wb_f = 1;
+bool g_wb_valid = false;
+uint32_t g_tv_weapon = 0, g_wscratch = 0;
+int g_smooth_weapon = -1;
+
+bool smooth_weapon() {
+    if (g_smooth_weapon < 0) {
+        const char *v = pt::option("PT_SMOOTH_WEAPON");
+        g_smooth_weapon = !(v && *v == '0');
+    }
+    return g_smooth_weapon != 0;
+}
+
+uint32_t weapon_table() {
+    using namespace pt;
+    /* as GetPlayerWeaponTable: the TOC entry is the table itself; current_player_index's holds
+     * the variable's address */
+    uint32_t idx_at = ld32(PT_IMAGE_TOC - kCurrentPlayerIndexPtrOff), tab = ld32(PT_IMAGE_TOC - kWeaponTablePtrOff);
+    if (!idx_at || !tab) return 0;
+    int player = (int16_t)ld16(idx_at);
+    if (player < 0 || player > 7) return 0;
+    return tab + (uint32_t)player * kWeaponTableSize;
+}
+
+WeaponItem read_item(uint32_t d) {
+    using namespace pt;
+    return {(int16_t)ld16(d), (int16_t)ld16(d + 12), (int16_t)ld16(d + 14), (int32_t)ld32(d + 4), (int32_t)ld32(d + 8)};
+}
+
+/* the weapon items as this tick left them (with the tick's own step phase), before drawing */
+void snapshot_weapons(PPCContext *c, uint32_t tick) {
+    using namespace pt;
+    if (!smooth_weapon()) return;
+    if (!g_tv_weapon) {
+        g_tv_weapon = tvector(kGetWeaponDisplay);
+        g_wscratch = sys_alloc(64);
+    }
+    WeaponSnap &s = g_wsnap[tick & 7];
+    s.tick = tick;
+    s.items.clear();
+    st16(g_wscratch, 0);
+    g_wsnapping = true;
+    for (int i = 0; i < 16; i++) {
+        uint32_t args[2] = {g_wscratch, g_wscratch + 8};
+        if (!(guest_call(c, g_tv_weapon, args, 2) & 0xFF)) break;
+        s.items.push_back(read_item(g_wscratch + 8));
+    }
+    g_wsnapping = false;
+}
+
+const WeaponSnap *weapon_snap(uint32_t tick) {
+    const WeaponSnap &s = g_wsnap[tick & 7];
+    return s.tick == tick ? &s : nullptr;
+}
+
 /* The camera to show at time `at`. Every frame, the real one drawn as a tick arrives and those
  * between, comes from here, so the view moves steadily instead of jumping ahead and back. */
 Camera blend(PPCContext *c, clock_type::time_point at) {
@@ -455,6 +537,10 @@ Camera blend(PPCContext *c, clock_type::time_point at) {
     Camera a, b;
     double t;
     bracket(at, a, b, t);
+    g_wb_ta = a.tick;
+    g_wb_tb = b.tick;
+    g_wb_f = t;
+    g_wb_valid = true;
     Camera cam = b;
     cam.x = (int16_t)lerp(a.x, b.x, t);
     cam.y = (int16_t)lerp(a.y, b.y, t);
@@ -532,6 +618,7 @@ extern "C" int pt_hook_render_screen(PPCContext *c) {
     track_tick(now.tick, g_tick_time, snap);
     remember(now, snap);
     if (!enabled()) return 0;
+    snapshot_weapons(c, now.tick);   /* the weapon as this tick left it, before the camera is blended */
 
     host::pump();   /* the newest mouse motion, as for the frames between */
     /* shown at the next refresh it can make (with vsync), so blend for that moment */
@@ -618,6 +705,42 @@ extern "C" int pt_hook_update_view_data(PPCContext *c) {
     return 1;
 }
 
+/* get_weapon_display_information(short *count, data): see "the weapon in hand" above */
+extern "C" int pt_hook_weapon_display(PPCContext *c) {
+    using namespace pt;
+    bool keep = g_between || g_wsnapping;   /* this drawing mustn't move the weapon's animations on */
+    bool mix = !g_wsnapping && g_pitchf_active && g_wb_valid && smooth_weapon();
+    if (!keep && !mix) return 0;
+    uint32_t countp = c->r[3], data = c->r[4];
+    int idx = (int16_t)ld16(countp);
+    uint32_t tab = keep ? weapon_table() : 0;
+    static uint8_t saved[kWeaponTableSize];
+    if (tab) memcpy(saved, g_mem + tab, kWeaponTableSize);
+    fn_01049D2C_orig(c);
+    if (tab) memcpy(g_mem + tab, saved, kWeaponTableSize);
+    if (!mix || !(c->r[3] & 0xFF) || idx < 0) return 1;
+    const WeaponSnap *sa = weapon_snap(g_wb_ta), *sb = weapon_snap(g_wb_tb);
+    if (!sa || !sb || idx >= (int)sa->items.size() || idx >= (int)sb->items.size()) return 1;
+    const WeaponItem &a = sa->items[idx], &b = sb->items[idx];
+    WeaponItem now = read_item(data);
+    /* the same part in the same place both ticks, and not a jump (a weapon change) */
+    if (a.coll != b.coll || a.coll != now.coll || a.vmode != b.vmode || a.hmode != b.hmode) return 1;
+    if (std::abs(b.v - a.v) > 0x4000 || std::abs(b.h - a.h) > 0x4000) return 1;
+    st32(data + 4, (uint32_t)(a.v + (int32_t)lround((b.v - a.v) * g_wb_f)));
+    st32(data + 8, (uint32_t)(a.h + (int32_t)lround((b.h - a.h) * g_wb_f)));
+    if (idx == 0) { g_weapon_v = (int32_t)ld32(data + 4); g_weapon_h = (int32_t)ld32(data + 8); }
+    return 1;
+}
+
+namespace pt {
+bool smooth_weapon_enabled() { return smooth_weapon(); }
+void set_smooth_weapon(bool on) {
+    g_smooth_weapon = on;
+    set_option("PT_SMOOTH_WEAPON", on ? "1" : "0");
+    logf(LOG_GFX, "interp: smooth weapon %s\n", on ? "on" : "off");
+}
+}  // namespace pt
+
 /* _prelandscape_horizontal_polygon_lines(polygon, view, data, y0, x0_table, line_count): each
  * line's first texture column (data + 20i) is (yaw << 16 or 17) + step * x0, shifted left 7 or
  * 6: 1 << 23 per angle either way. Add the facing's fraction so the sky turns with the view. */
@@ -656,7 +779,16 @@ extern "C" int pt_hook_idle_game_state(PPCContext *c) {
         /* k refreshes after the last frame; start drawing only when it would just make it */
         bool early;
         shown = g_pacer.plan(now, g_pacer.k, early);
-        if (early) return 0;
+        if (early) {
+            /* while waiting, take mouse reports as they come so each is timed (the frames read
+             * the mouse between reports; reports seen once a frame came in bunches) */
+            static clock_type::time_point last_pump;
+            if (now - last_pump > std::chrono::microseconds(500)) {
+                last_pump = now;
+                host::pump();
+            }
+            return 0;
+        }
     } else if (since_frame < frame_interval()) {
         return 0;
     }
@@ -685,7 +817,9 @@ extern "C" int pt_hook_idle_game_state(PPCContext *c) {
     g_yaw_frac = cam.yawf - std::floor(cam.yawf);
     g_yaw_patch.apply(cam.yaw, g_yaw_frac);
     uint32_t args[2] = {wv, bitmap};
+    g_between = true;   /* the weapon's animations wait for the next tick */
     guest_call(c, g_tv_render_view, args, 2);
+    g_between = false;
     g_yaw_patch.restore();
     g_pitchf_active = false;
     guest_call(c, g_tv_update_screen, nullptr, 0);

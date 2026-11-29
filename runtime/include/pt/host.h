@@ -27,6 +27,7 @@ void mouse_global(int16_t &v, int16_t &h);
 bool mouse_down();
 void take_mouse_delta(int &dx, int &dy);   /* mouse motion (guest pixels) since the last call */
 void peek_mouse_delta(int &dx, int &dy);   /* the same, without taking it */
+void peek_mouse_delta_exact(double &dx, double &dy);   /* ... unrounded (guest pixels and fractions) */
 int refresh_rate();                        /* the window's display, in Hz */
 /* the last present: just before SDL_RenderPresent and when it returned (with vsync, at a refresh) */
 void last_present(std::chrono::steady_clock::time_point &begin, std::chrono::steady_clock::time_point &end);
@@ -40,11 +41,14 @@ int side_width();
 void reconfigure_width();   /* re-read the widescreen option and resize to it */
 uint32_t *side_row(int y);
 void set_sides_live(bool (*fn)());
-/* high resolution: hires_frame(w, h, depth) is a w x h buffer of the full-size 3D view's guest
- * pixels (8, 16 or 32 bits, rows packed), converted through the display's colours as it is
- * presented (so fades show) in place of the Mac screen while set_hires_live's function says so */
-uint8_t *hires_frame(int w, int h, int depth);
+/* high resolution: the full-size 3D view is the w x h bitmap at guest address `base` (8, 16 or
+ * 32 bits), read and converted through the display's colours at each present (so fades show)
+ * in place of the Mac screen while set_hires_live's function says so */
+void set_hires_source(uint32_t base, int w, int h, int row_bytes, int depth);
 void set_hires_live(bool (*fn)());
+/* PT_LOG=gfx: mean ms per high-resolution present since the last call (the Mac screen's
+ * conversion, the frame's, the texture upload, the present call); false if none */
+bool hires_stats(double &mac, double &conv, double &upload, double &pres);
 bool is_fullscreen();                      /* the window covers its monitor */
 void set_fullscreen(bool on);
 uint16_t modifiers();

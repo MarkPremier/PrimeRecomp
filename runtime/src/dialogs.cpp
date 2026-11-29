@@ -38,7 +38,8 @@ static std::string g_param[4];
 
 /* ---------- the port's own settings in Preferences > Graphics ----------
  * DITL 4001 (the Graphics pane, appended by the game's handle_switch) gains checkboxes:
- * "Smooth Motion" beside "Choose Monitor..." and "Widescreen" beside "Hardware Acceleration".
+ * "Smooth Motion" beside "Choose Monitor...", "Widescreen" beside "Hardware Acceleration" and
+ * "Smooth Weapon" beside "Draw Every Other Line".
  * The game never sees them: clicks on them are handled here, and each choice is applied on OK
  * (item 1 of the Preferences dialog) and dropped on Cancel. */
 struct PortCheck {
@@ -52,7 +53,8 @@ struct PortCheck {
 };
 static PortCheck g_checks[] = {
     {"Smooth Motion", 206, 172, 224, 312, interpolation_enabled, set_interpolation},
-    {"Widescreen", 178, 205, 196, 310, widescreen_enabled, set_widescreen},
+    {"Widescreen", 178, 187, 196, 306, widescreen_enabled, set_widescreen},
+    {"Smooth Weapon", 162, 187, 179, 306, smooth_weapon_enabled, set_smooth_weapon},
 };
 
 static PortCheck *check_labelled(const std::string &label) {

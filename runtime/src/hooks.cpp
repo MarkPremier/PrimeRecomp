@@ -70,10 +70,12 @@ void mouse_ticks_simulated(int n) {
  * the player's facing and pitch. False when the mouse isn't looking, so the frame blends. */
 bool mouse_pending(float &yaw, float &pitch) {
     if (!g_view_mode) return false;
-    int dx, dy;
-    host::peek_mouse_delta(dx, dy);
-    yaw = g_yaw_acc + dx * g_speed;
-    pitch = g_pitch_acc - dy * g_pitch_scale * 0.5f;
+    /* unrounded: the frames show every mouse count, not whole guest pixels (each a whole angle
+     * of turn, 1/512 of a circle: a slow pan stood still, then jumped ~10 pixels at 480 lines) */
+    double dx, dy;
+    host::peek_mouse_delta_exact(dx, dy);
+    yaw = g_yaw_acc + (float)dx * g_speed;
+    pitch = g_pitch_acc - (float)dy * g_pitch_scale * 0.5f;
     for (auto &s : g_unsimulated) {
         yaw += (float)s.yaw;
         pitch += (float)s.pitch;

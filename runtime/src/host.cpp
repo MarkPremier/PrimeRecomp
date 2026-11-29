@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <intrin.h>
+#include <tmmintrin.h>
 #include <cmath>
 #include <atomic>
 #include <cstdio>
@@ -37,16 +39,15 @@ static SDL_Texture *g_tex;
 /* Widescreen: the presented frame is g_w x 480, the 640x480 Mac screen in the middle and
  * g_ext columns either side. The sides show the game's widened 3D view (widescreen.cpp
  * fills g_side) while g_sides_live says so, and are black otherwise. */
-constexpr int kMaxW = 1000;   /* the renderer's tables held 1024 columns (4096 since the hires patches; wider untested) */
+constexpr int kMaxW = 1280;   /* 2.67:1, past 21:9 monitors (2.39); the renderer allows 4096 columns since the hires patches */
 static int g_w = 640, g_ext = 0;
 static uint32_t g_rgba[kMaxW * 480];
 static uint32_t g_side[480][2 * (kMaxW - 640) / 2 + 2];
 static bool (*g_sides_live)() = nullptr;
 /* High resolution (widescreen.cpp): the 3D view at full size, presented instead of the
  * g_w x 480 frame while g_hires_live says so. */
-static std::vector<uint8_t> g_hires_raw;   /* guest pixels */
-static std::vector<uint32_t> g_hires;      /* as presented */
-static int g_hires_w = 0, g_hires_h = 0, g_hires_depth = 0;
+static uint32_t g_hires_base = 0;          /* the frame in guest memory (widescreen.cpp's world bitmap) */
+static int g_hires_w = 0, g_hires_h = 0, g_hires_rb = 0, g_hires_depth = 0;
 static SDL_Texture *g_hires_tex = nullptr;
 static int g_hires_tex_w = 0, g_hires_tex_h = 0;
 static bool (*g_hires_live)() = nullptr;
@@ -58,6 +59,36 @@ static uint8_t g_keys[16];
 static uint8_t g_script_keys[16];   /* held by PT_INPUT (hold/release) */
 static int g_mx = 320, g_my = 240;
 static std::atomic<int> g_dx_acc{0}, g_dy_acc{0};   /* raw motion since take_mouse_delta (mouse look) */
+/* Raw motion over time, for the frames between ticks: a mouse reports at its own rate (125 Hz
+ * is common) and a 144 Hz display then gets 0, 1 or 2 reports a frame, so a slow pan jittered.
+ * Frames read the motion a report interval in the past, interpolated between reports. */
+struct MotionSample {
+    std::chrono::steady_clock::time_point t;
+    int64_t x, y;   /* raw counts so far */
+};
+static std::deque<MotionSample> g_motion;
+static int64_t g_cum_x = 0, g_cum_y = 0, g_cum_taken_x = 0, g_cum_taken_y = 0;
+static double g_motion_iv = 0.008;   /* smoothed time between reports (seconds) */
+
+static void add_motion(int dx, int dy) {
+    if (!dx && !dy) return;
+    g_dx_acc += dx;
+    g_dy_acc += dy;
+    g_cum_x += dx;
+    g_cum_y += dy;
+    auto now = std::chrono::steady_clock::now();
+    if (!g_motion.empty()) {
+        double iv = std::chrono::duration<double>(now - g_motion.back().t).count();
+        if (iv > 0.0002 && iv < 0.05) g_motion_iv += 0.05 * (iv - g_motion_iv);   /* while moving */
+    }
+    if (!g_motion.empty() && g_motion.back().t == now) {
+        g_motion.back().x = g_cum_x;
+        g_motion.back().y = g_cum_y;
+    } else {
+        g_motion.push_back({now, g_cum_x, g_cum_y});
+    }
+    while (g_motion.size() > 2 && now - g_motion.front().t > std::chrono::milliseconds(250)) g_motion.pop_front();
+}
 static double g_mouse_div = 1.0;                     /* raw counts per guest pixel (init) */
 static bool g_button = false;
 static int g_cursor_level = 0;     /* < 0 hidden */
@@ -343,14 +374,15 @@ static void run_script() {
     while (g_script_pos < g_script.size() && g_script[g_script_pos].t <= now) {
         Scripted &x = g_script[g_script_pos++];
         if (x.op == "move" || x.op == "click") {
-            g_dx_acc += (int)lround((x.a - g_mx) * g_mouse_div);
-            g_dy_acc += (int)lround((x.b - g_my) * g_mouse_div);
+            add_motion((int)lround((x.a - g_mx) * g_mouse_div), (int)lround((x.b - g_my) * g_mouse_div));
             g_mx = x.a;
             g_my = x.b;
         }
+        if (x.op == "raw") {     /* raw mouse counts, as a real mouse sends them */
+            add_motion(x.a, x.b);
+        }
         if (x.op == "nudge") {   /* relative motion in guest pixels, as raw mouse counts */
-            g_dx_acc += (int)lround(x.a * g_mouse_div);
-            g_dy_acc += (int)lround(x.b * g_mouse_div);
+            add_motion((int)lround(x.a * g_mouse_div), (int)lround(x.b * g_mouse_div));
         }
         if (x.op == "click" || x.op == "down") { g_button = true; post_event({1, 0, ticks(), (int16_t)g_my, (int16_t)g_mx, modifiers()}); }
         if (x.op == "click" || x.op == "up") {
@@ -407,8 +439,7 @@ void pump() {
             break;
         case SDL_KEYUP: key_event(ev.key, false); break;
         case SDL_MOUSEMOTION:
-            g_dx_acc += ev.motion.xrel;
-            g_dy_acc += ev.motion.yrel;
+            add_motion(ev.motion.xrel, ev.motion.yrel);
             if (g_relative) { g_mx += ev.motion.xrel; g_my += ev.motion.yrel; }
             else window_to_guest(ev.motion.x, ev.motion.y, g_mx, g_my);
             g_obscured = false;
@@ -473,6 +504,8 @@ bool mouse_down() { return g_button; }
 /* raw counts to guest pixels (see init), keeping the remainder for next time */
 static double g_rem_x = 0, g_rem_y = 0;
 void take_mouse_delta(int &dx, int &dy) {
+    g_cum_taken_x = g_cum_x;
+    g_cum_taken_y = g_cum_y;
     double x = g_dx_acc.exchange(0) / g_mouse_div + g_rem_x, y = g_dy_acc.exchange(0) / g_mouse_div + g_rem_y;
     dx = (int)x;
     dy = (int)y;
@@ -482,6 +515,37 @@ void take_mouse_delta(int &dx, int &dy) {
 void peek_mouse_delta(int &dx, int &dy) {
     dx = (int)(g_dx_acc.load() / g_mouse_div + g_rem_x);
     dy = (int)(g_dy_acc.load() / g_mouse_div + g_rem_y);
+}
+/* the same, unrounded (what take_mouse_delta would hand out plus the remainder it would keep),
+ * as the motion stood a report interval ago, between the reports either side */
+void peek_mouse_delta_exact(double &dx, double &dy) {
+    double cx = (double)g_cum_x, cy = (double)g_cum_y;
+    if (g_motion.size() >= 2) {
+        double delay = std::min(std::max(g_motion_iv, 0.001), 0.012);
+        auto at = std::chrono::steady_clock::now() - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                          std::chrono::duration<double>(delay));
+        size_t i = g_motion.size();
+        while (i > 0 && g_motion[i - 1].t > at) i--;   /* g_motion[i - 1] is the last report by `at` */
+        if (i == 0) {
+            cx = (double)g_motion.front().x;
+            cy = (double)g_motion.front().y;
+        } else if (i < g_motion.size()) {
+            const MotionSample &a = g_motion[i - 1], &b = g_motion[i];
+            /* after a rest, motion starts a report interval before its first report, not at the last one */
+            auto from = std::max(a.t, b.t - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                std::chrono::duration<double>(g_motion_iv * 1.5)));
+            double span = std::chrono::duration<double>(b.t - from).count();
+            double f = span > 0 ? std::chrono::duration<double>(at - from).count() / span : 1.0;
+            f = f < 0 ? 0 : f > 1 ? 1 : f;
+            cx = a.x + (b.x - a.x) * f;
+            cy = a.y + (b.y - a.y) * f;
+        } else {
+            cx = (double)g_motion.back().x;
+            cy = (double)g_motion.back().y;
+        }
+    }
+    dx = (cx - (double)g_cum_taken_x) / g_mouse_div + g_rem_x;
+    dy = (cy - (double)g_cum_taken_y) / g_mouse_div + g_rem_y;
 }
 static bool g_fake_fullscreen = false;   /* PT_NO_FULLSCREEN (tests): decisions only */
 bool is_fullscreen() {
@@ -497,23 +561,30 @@ void set_fullscreen(bool on) {
 int side_width() { return g_ext; }
 uint32_t *side_row(int y) { return y >= 0 && y < 480 ? g_side[y] : nullptr; }
 void set_sides_live(bool (*fn)()) { g_sides_live = fn; }
-uint8_t *hires_frame(int w, int h, int depth) {
-    if (w != g_hires_w || h != g_hires_h || depth != g_hires_depth) {
-        g_hires_raw.assign((size_t)w * h * (depth / 8), 0);
-        g_hires.assign((size_t)w * h, 0xFF000000u);
-        g_hires_w = w;
-        g_hires_h = h;
-        g_hires_depth = depth;
-    }
-    return g_hires_raw.data();
+void set_hires_source(uint32_t base, int w, int h, int row_bytes, int depth) {
+    g_hires_base = base;
+    g_hires_w = w;
+    g_hires_h = h;
+    g_hires_rb = row_bytes;
+    g_hires_depth = depth;
 }
 
-/* the high-resolution frame through the display's colours now: the screen's colour table at 8
- * bits, the driver's ramps (fades) at 16 and 32 */
-static void convert_hires() {
-    const uint8_t *p = g_hires_raw.data();
-    uint32_t *o = g_hires.data();
-    size_t n = (size_t)g_hires_w * g_hires_h;
+static bool have_ssse3() {
+    static const bool yes = [] {
+        int r[4];
+        __cpuid(r, 1);
+        return (r[2] & (1 << 9)) != 0;
+    }();
+    return yes;
+}
+
+/* The high-resolution frame, read from the game's world bitmap as it is now, through the
+ * display's colours now (the screen's colour table at 8 bits, the driver's ramps, which fade,
+ * at 16 and 32), into rows of ARGB `pitch` bytes apart. At 32 bits with no fade running the
+ * ramps change nothing: the guest's big-endian xRGB pixels just swap to ARGB (16 at a time). */
+static void convert_hires(uint8_t *out, int pitch) {
+    const uint8_t *src = g_mem + g_hires_base;
+    int w = g_hires_w, h = g_hires_h;
     if (g_hires_depth == 8) {
         auto pal = qd::screen_palette();
         uint32_t lut[256];
@@ -521,7 +592,11 @@ static void convert_hires() {
             qd::RGB c = i < (int)pal.size() ? pal[i] : qd::RGB{0, 0, 0};
             lut[i] = 0xFF000000u | (uint32_t)(c.r >> 8) << 16 | (uint32_t)(c.g >> 8) << 8 | (c.b >> 8);
         }
-        for (size_t i = 0; i < n; i++) o[i] = lut[p[i]];
+        for (int y = 0; y < h; y++) {
+            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
+            for (int x = 0; x < w; x++) o[x] = lut[p[x]];
+        }
         return;
     }
     uint8_t mr[256], mg[256], mb[256];
@@ -530,11 +605,35 @@ static void convert_hires() {
         static uint32_t lut[32768];
         for (uint32_t v = 0; v < 32768; v++)
             lut[v] = 0xFF000000u | (uint32_t)mr[(v >> 10) & 31] << 16 | (uint32_t)mg[(v >> 5) & 31] << 8 | mb[v & 31];
-        for (size_t i = 0; i < n; i++) o[i] = lut[((uint32_t)p[2 * i] << 8 | p[2 * i + 1]) & 0x7FFF];
+        for (int y = 0; y < h; y++) {
+            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
+            for (int x = 0; x < w; x++) o[x] = lut[((uint32_t)p[2 * x] << 8 | p[2 * x + 1]) & 0x7FFF];
+        }
         return;
     }
-    for (size_t i = 0; i < n; i++, p += 4)
-        o[i] = 0xFF000000u | (uint32_t)mr[p[1]] << 16 | (uint32_t)mg[p[2]] << 8 | mb[p[3]];
+    bool identity = true;
+    for (int i = 0; i < 256 && identity; i++) identity = mr[i] == i && mg[i] == i && mb[i] == i;
+    if (identity && have_ssse3()) {
+        const __m128i swap = _mm_setr_epi8(3, 2, 1, -1, 7, 6, 5, -1, 11, 10, 9, -1, 15, 14, 13, -1);
+        const __m128i alpha = _mm_set1_epi32((int)0xFF000000u);
+        for (int y = 0; y < h; y++) {
+            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            uint8_t *o = out + (size_t)y * pitch;
+            int x = 0;
+            for (; x + 4 <= w; x += 4) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(p + 4 * x));
+                _mm_storeu_si128((__m128i *)(o + 4 * x), _mm_or_si128(_mm_shuffle_epi8(v, swap), alpha));
+            }
+            for (; x < w; x++) ((uint32_t *)o)[x] = 0xFF000000u | (uint32_t)p[4 * x + 1] << 16 | (uint32_t)p[4 * x + 2] << 8 | p[4 * x + 3];
+        }
+        return;
+    }
+    for (int y = 0; y < h; y++) {
+        const uint8_t *p = src + (size_t)y * g_hires_rb;
+        uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
+        for (int x = 0; x < w; x++, p += 4) o[x] = 0xFF000000u | (uint32_t)mr[p[1]] << 16 | (uint32_t)mg[p[2]] << 8 | mb[p[3]];
+    }
 }
 void set_hires_live(bool (*fn)()) { g_hires_live = fn; }
 void last_present(std::chrono::steady_clock::time_point &begin, std::chrono::steady_clock::time_point &end) {
@@ -557,6 +656,13 @@ void show_cursor() { if (g_cursor_level < 0) g_cursor_level++; }
 void init_cursor() { g_cursor_level = 0; g_obscured = false; }
 void obscure_cursor() { g_obscured = true; }
 
+/* PT_LOG=gfx: where a high-resolution present's time goes (ms, summed; hires_stats reads them) */
+static double g_st_mac = 0, g_st_conv = 0, g_st_upload = 0, g_st_present = 0;
+static int g_st_n = 0;
+static double ms_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
 void present(bool force) {
     uint64_t now = SDL_GetTicks64();
     static uint64_t last_forced = 0;
@@ -565,8 +671,12 @@ void present(bool force) {
      * event pump would only add vsync waits; they keep menus, dialogs and movies on screen. */
     else if (now - g_last_present < 15 || now - last_forced < 100) return;
     g_last_present = now;
+    auto st0 = std::chrono::steady_clock::now();
     qd::Screen sc = qd::screen();
     const uint8_t *fb = g_mem + sc.base;
+    /* the full-size 3D view replaces the Mac screen, its sides and the (hidden) cursor */
+    const bool hi = g_hires_live && g_hires_w > 0 && g_hires_base && g_hires_live();
+    if (!hi) {
     if (sc.depth == 8) {
         auto pal = qd::screen_palette();
         uint32_t lut[256];
@@ -637,21 +747,31 @@ void present(bool force) {
             }
         }
     }
+    }   /* !hi */
     /* debugging aids: periodic screenshots and a run-time limit */
     static const char *shot_dir = getenv("PT_SHOT_DIR");
     static const char *run_secs = getenv("PT_RUN_SECONDS");
     static uint64_t last_shot = 0;
     static int shot_n = 0;
     static const uint64_t shot_ms = getenv("PT_SHOT_MS") ? (uint64_t)atoi(getenv("PT_SHOT_MS")) : 2000;
-    const bool hi = g_hires_live && g_hires_w > 0 && g_hires_live();
-    if (hi) convert_hires();
-    if (shot_dir && now - last_shot >= shot_ms) {
+    static const uint64_t shot_from = getenv("PT_SHOT_FROM") ? (uint64_t)atoi(getenv("PT_SHOT_FROM")) : 0;   /* ms */
+    static const uint64_t shot_to = getenv("PT_SHOT_TO") ? (uint64_t)atoi(getenv("PT_SHOT_TO")) : UINT64_MAX;
+    double st_mac = ms_since(st0);
+    if (shot_dir && now >= shot_from && now <= shot_to && now - last_shot >= shot_ms) {
         last_shot = now;
-        SDL_Surface *surf = hi ? SDL_CreateRGBSurfaceWithFormatFrom(g_hires.data(), g_hires_w, g_hires_h, 32, g_hires_w * 4,
+        std::vector<uint32_t> shot;
+        if (hi) {
+            shot.resize((size_t)g_hires_w * g_hires_h);
+            convert_hires((uint8_t *)shot.data(), g_hires_w * 4);
+        }
+        SDL_Surface *surf = hi ? SDL_CreateRGBSurfaceWithFormatFrom(shot.data(), g_hires_w, g_hires_h, 32, g_hires_w * 4,
                                                                     SDL_PIXELFORMAT_ARGB8888)
                                : SDL_CreateRGBSurfaceWithFormatFrom(g_rgba, g_w, 480, 32, g_w * 4, SDL_PIXELFORMAT_ARGB8888);
         char path[512];
-        snprintf(path, sizeof path, "%s/shot_%03d.bmp", shot_dir, shot_n++);
+        if (shot_from || shot_to != UINT64_MAX)   /* a window of dense shots: name them by time (ms) */
+            snprintf(path, sizeof path, "%s/shot_%03d_%llu.bmp", shot_dir, shot_n++, (unsigned long long)now);
+        else
+            snprintf(path, sizeof path, "%s/shot_%03d.bmp", shot_dir, shot_n++);
         SDL_SaveBMP(surf, path);
         SDL_FreeSurface(surf);
         if (sc.depth == 8) {
@@ -669,6 +789,8 @@ void present(bool force) {
         }
     }
     if (run_secs && now > (uint64_t)atoi(run_secs) * 1000) { SDL_Quit(); std::_Exit(0); }
+    auto st2 = std::chrono::steady_clock::now();
+    double st_conv = 0;
     SDL_RenderClear(g_ren);
     if (hi) {
         if (!g_hires_tex || g_hires_tex_w != g_hires_w || g_hires_tex_h != g_hires_h) {
@@ -677,15 +799,37 @@ void present(bool force) {
             g_hires_tex_w = g_hires_w;
             g_hires_tex_h = g_hires_h;
         }
-        SDL_UpdateTexture(g_hires_tex, nullptr, g_hires.data(), g_hires_w * 4);
+        void *pixels = nullptr;
+        int pitch = 0;
+        if (SDL_LockTexture(g_hires_tex, nullptr, &pixels, &pitch) == 0) {   /* convert straight into it */
+            convert_hires((uint8_t *)pixels, pitch);
+            SDL_UnlockTexture(g_hires_tex);
+        }
+        st_conv = ms_since(st2);
         SDL_RenderCopy(g_ren, g_hires_tex, nullptr, nullptr);   /* the logical g_w x 480, at the window's pixels */
     } else {
         SDL_UpdateTexture(g_tex, nullptr, g_rgba, g_w * 4);
         SDL_RenderCopy(g_ren, g_tex, nullptr, nullptr);
     }
     g_present_begin = std::chrono::steady_clock::now();
+    double st_upload = std::chrono::duration<double, std::milli>(g_present_begin - st2).count() - st_conv;
     SDL_RenderPresent(g_ren);
     g_present_end = std::chrono::steady_clock::now();
+    if (hi) {
+        g_st_mac += st_mac;
+        g_st_conv += st_conv;
+        g_st_upload += st_upload;
+        g_st_present += std::chrono::duration<double, std::milli>(g_present_end - g_present_begin).count();
+        g_st_n++;
+    }
+}
+
+bool hires_stats(double &mac, double &conv, double &upload, double &pres) {
+    if (!g_st_n) return false;
+    mac = g_st_mac / g_st_n; conv = g_st_conv / g_st_n; upload = g_st_upload / g_st_n; pres = g_st_present / g_st_n;
+    g_st_mac = g_st_conv = g_st_upload = g_st_present = 0;
+    g_st_n = 0;
+    return true;
 }
 
 }  // namespace pt::host
