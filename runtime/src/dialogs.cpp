@@ -37,9 +37,8 @@ enum { kWinControlList = 140, kDlgItems = 156, kDlgTextH = 160, kDlgEditField = 
 static std::string g_param[4];
 
 /* ---------- the port's own settings in Preferences > Graphics ----------
- * DITL 4001 (the Graphics pane, appended by the game's handle_switch) gains checkboxes:
- * "Smooth Motion" beside "Choose Monitor...", "Widescreen" beside "Hardware Acceleration" and
- * "Smooth Weapon" beside "Draw Every Other Line"; "Smooth Textures" is under "Smooth Motion".
+ * DITL 4001 (the Graphics pane, appended by the game's handle_switch) gains a
+ * column of checkboxes beside the game's own two and its "Choose Monitor..." button.
  * The game never sees them: clicks on them are handled here, and each choice is applied on OK
  * (item 1 of the Preferences dialog) and dropped on Cancel. */
 struct PortCheck {
@@ -52,10 +51,11 @@ struct PortCheck {
     int pending = -1;
 };
 static PortCheck g_checks[] = {
-    {"Smooth Motion", 200, 172, 216, 312, interpolation_enabled, set_interpolation},
-    {"Smooth Textures", 217, 172, 233, 312, smooth_textures_enabled, set_smooth_textures},
-    {"Widescreen", 178, 187, 196, 306, widescreen_enabled, set_widescreen},
-    {"Smooth Weapon", 162, 187, 179, 306, smooth_weapon_enabled, set_smooth_weapon},
+    {"Widescreen", 158, 187, 173, 312, widescreen_enabled, set_widescreen},
+    {"Full Screen HUD", 173, 187, 188, 312, hud_enabled, set_hud_enabled},
+    {"Smooth Motion", 188, 187, 203, 312, interpolation_enabled, set_interpolation},
+    {"Smooth Weapon", 203, 187, 218, 312, smooth_weapon_enabled, set_smooth_weapon},
+    {"Smooth Textures", 218, 187, 233, 312, smooth_textures_enabled, set_smooth_textures},
 };
 
 static PortCheck *check_labelled(const std::string &label) {

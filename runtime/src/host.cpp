@@ -608,10 +608,8 @@ static bool have_ssse3() {
  * display's colours now (the screen's colour table at 8 bits, the driver's ramps, which fade,
  * at 16 and 32), into rows of ARGB `pitch` bytes apart. At 32 bits with no fade running the
  * ramps change nothing: the guest's big-endian xRGB pixels just swap to ARGB (16 at a time). */
-static void convert_hires(uint8_t *out, int pitch) {
-    const uint8_t *src = g_mem + g_hires_base;
-    int w = g_hires_w, h = g_hires_h;
-    if (g_hires_depth == 8) {
+static void convert_pixels(const uint8_t *src, int w, int h, int rb, int depth, uint8_t *out, int pitch) {
+    if (depth == 8) {
         auto pal = qd::screen_palette();
         uint32_t lut[256];
         for (int i = 0; i < 256; i++) {
@@ -619,20 +617,20 @@ static void convert_hires(uint8_t *out, int pitch) {
             lut[i] = 0xFF000000u | (uint32_t)(c.r >> 8) << 16 | (uint32_t)(c.g >> 8) << 8 | (c.b >> 8);
         }
         for (int y = 0; y < h; y++) {
-            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            const uint8_t *p = src + (size_t)y * rb;
             uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
             for (int x = 0; x < w; x++) o[x] = lut[p[x]];
         }
         return;
     }
     uint8_t mr[256], mg[256], mb[256];
-    qd::direct_maps(g_hires_depth, mr, mg, mb);
-    if (g_hires_depth == 16) {
+    qd::direct_maps(depth, mr, mg, mb);
+    if (depth == 16) {
         static uint32_t lut[32768];
         for (uint32_t v = 0; v < 32768; v++)
             lut[v] = 0xFF000000u | (uint32_t)mr[(v >> 10) & 31] << 16 | (uint32_t)mg[(v >> 5) & 31] << 8 | mb[v & 31];
         for (int y = 0; y < h; y++) {
-            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            const uint8_t *p = src + (size_t)y * rb;
             uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
             for (int x = 0; x < w; x++) o[x] = lut[((uint32_t)p[2 * x] << 8 | p[2 * x + 1]) & 0x7FFF];
         }
@@ -644,7 +642,7 @@ static void convert_hires(uint8_t *out, int pitch) {
         const __m128i swap = _mm_setr_epi8(3, 2, 1, -1, 7, 6, 5, -1, 11, 10, 9, -1, 15, 14, 13, -1);
         const __m128i alpha = _mm_set1_epi32((int)0xFF000000u);
         for (int y = 0; y < h; y++) {
-            const uint8_t *p = src + (size_t)y * g_hires_rb;
+            const uint8_t *p = src + (size_t)y * rb;
             uint8_t *o = out + (size_t)y * pitch;
             int x = 0;
             for (; x + 4 <= w; x += 4) {
@@ -656,12 +654,71 @@ static void convert_hires(uint8_t *out, int pitch) {
         return;
     }
     for (int y = 0; y < h; y++) {
-        const uint8_t *p = src + (size_t)y * g_hires_rb;
+        const uint8_t *p = src + (size_t)y * rb;
         uint32_t *o = (uint32_t *)(out + (size_t)y * pitch);
         for (int x = 0; x < w; x++, p += 4) o[x] = 0xFF000000u | (uint32_t)mr[p[1]] << 16 | (uint32_t)mg[p[2]] << 8 | mb[p[3]];
     }
 }
+static void convert_hires(uint8_t *out, int pitch) {
+    convert_pixels(g_mem + g_hires_base, g_hires_w, g_hires_h, g_hires_rb, g_hires_depth, out, pitch);
+}
 void set_hires_live(bool (*fn)()) { g_hires_live = fn; }
+
+/* ---------- the control panel over the full-screen view ---------- */
+static const uint8_t *g_hud = nullptr, *g_hud_alpha = nullptr;
+static int g_hud_rb = 0, g_hud_depth = 0;
+static bool (*g_hud_live)() = nullptr;
+static bool g_hold = false;
+void set_hud(const uint8_t *pixels, int row_bytes, int depth, const uint8_t *alpha) {
+    g_hud = pixels;
+    g_hud_rb = row_bytes;
+    g_hud_depth = depth;
+    g_hud_alpha = alpha;
+}
+void set_hud_live(bool (*fn)()) { g_hud_live = fn; }
+static bool g_hud_item = false;
+void set_hud_item(bool shown) { g_hud_item = shown; }
+void hold_present(bool on) { g_hold = on; }
+
+/* The figure and weapon left of its middle go in the left corner, and the right half (the other
+ * figure, name, access cards) in the right one. The box for the selected inventory item, the
+ * panel's left end, comes after the weapon, and only while there is an item in it. It is enlarged in whole steps first and then brought to its
+ * size smoothly, which keeps the small lettering even and sharp. */
+static void draw_hud() {
+    constexpr int kItem = 170, kSplit = 404, kUp = 3;
+    if (!g_hud || !g_hud_live || !g_hud_live()) return;
+    static SDL_Texture *panel = nullptr, *big = nullptr;
+    if (!panel) {
+        panel = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, kHudW, kHudH);
+        big = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, kHudW * kUp, kHudH * kUp);
+        if (panel) { SDL_SetTextureBlendMode(panel, SDL_BLENDMODE_NONE); SDL_SetTextureScaleMode(panel, SDL_ScaleModeNearest); }
+        if (big) { SDL_SetTextureBlendMode(big, SDL_BLENDMODE_BLEND); SDL_SetTextureScaleMode(big, SDL_ScaleModeLinear); }
+    }
+    if (!panel) return;
+    static uint32_t px[kHudW * kHudH];
+    convert_pixels(g_hud, kHudW, kHudH, g_hud_rb, g_hud_depth, (uint8_t *)px, kHudW * 4);
+    for (int i = 0; i < kHudW * kHudH; i++) px[i] = (px[i] & 0xFFFFFFu) | (uint32_t)g_hud_alpha[i] << 24;
+    SDL_UpdateTexture(panel, nullptr, px, kHudW * 4);
+    SDL_Texture *from = panel;
+    int up = 1;
+    if (big && SDL_SetRenderTarget(g_ren, big) == 0) {
+        SDL_RenderCopy(g_ren, panel, nullptr, nullptr);
+        SDL_SetRenderTarget(g_ren, nullptr);
+        from = big;
+        up = kUp;
+    } else {
+        SDL_SetTextureBlendMode(panel, SDL_BLENDMODE_BLEND);
+    }
+    uint8_t lit = world_shaded ? 110 : 255;   /* paused: as dark as the view */
+    SDL_SetTextureColorMod(from, lit, lit, lit);
+    /* on a 4:3 screen, no bigger than leaves the weapon in hand clear */
+    float s = std::min((float)hud_scale(), (g_w / 2 - 55) / (float)kSplit), h = kHudH * s;
+    SDL_Rect i{0, 0, kItem * up, kHudH * up}, l{kItem * up, 0, (kSplit - kItem) * up, kHudH * up}, r{kSplit * up, 0, (kHudW - kSplit) * up, kHudH * up};
+    SDL_FRect dl{0, 480 - h, (kSplit - kItem) * s, h}, di{dl.w, 480 - h, kItem * s, h}, dr{g_w - (kHudW - kSplit) * s, 480 - h, (kHudW - kSplit) * s, h};
+    SDL_RenderCopyF(g_ren, from, &l, &dl);
+    if (g_hud_item) SDL_RenderCopyF(g_ren, from, &i, &di);
+    SDL_RenderCopyF(g_ren, from, &r, &dr);
+}
 void last_present(std::chrono::steady_clock::time_point &begin, std::chrono::steady_clock::time_point &end) {
     begin = g_present_begin;
     end = g_present_end;
@@ -690,6 +747,7 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
 }
 
 void present(bool force) {
+    if (g_hold) return;
     uint64_t now = SDL_GetTicks64();
     static uint64_t last_forced = 0;
     if (force) last_forced = now;
@@ -838,6 +896,19 @@ void present(bool force) {
         SDL_UpdateTexture(g_tex, nullptr, g_rgba, g_w * 4);
         SDL_SetTextureScaleMode(g_tex, now < g_movie_until ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         SDL_RenderCopy(g_ren, g_tex, nullptr, nullptr);
+    }
+    draw_hud();
+    /* PT_SHOT_WINDOW: ... and what the window shows, the control panel over the view included */
+    static const bool shot_window = getenv("PT_SHOT_WINDOW") != nullptr;
+    if (shot_window && shot_dir && last_shot == now) {
+        int ow = 0, oh = 0;
+        SDL_GetRendererOutputSize(g_ren, &ow, &oh);
+        if (SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ARGB8888)) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/window_%03d.bmp", shot_dir, shot_n - 1);
+            if (SDL_RenderReadPixels(g_ren, nullptr, SDL_PIXELFORMAT_ARGB8888, surf->pixels, surf->pitch) == 0) SDL_SaveBMP(surf, path);
+            SDL_FreeSurface(surf);
+        }
     }
     g_present_begin = std::chrono::steady_clock::now();
     double st_upload = std::chrono::duration<double, std::milli>(g_present_begin - st2).count() - st_conv;

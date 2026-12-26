@@ -46,6 +46,14 @@ void set_sides_live(bool (*fn)());
  * in place of the Mac screen while set_hires_live's function says so */
 void set_hires_source(uint32_t base, int w, int h, int row_bytes, int depth);
 void set_hires_live(bool (*fn)());
+/* the control panel over the full-screen view (hud.cpp): kHudW x kHudH pixels as the Mac screen
+ * has them (converted at each present, so fades show) and how solid each is; both stay the
+ * caller's. Shown in the bottom corners while set_hud_live's function says so. */
+constexpr int kHudW = 640, kHudH = 160;
+void set_hud(const uint8_t *pixels, int row_bytes, int depth, const uint8_t *alpha);
+void set_hud_live(bool (*fn)());
+void set_hud_item(bool shown);   /* an inventory item is selected: show the box it is in */
+void hold_present(bool on);   /* the Mac screen is being borrowed: show nothing meanwhile */
 /* PT_LOG=gfx: mean ms per high-resolution present since the last call (the Mac screen's
  * conversion, the frame's, the texture upload, the present call); false if none */
 bool hires_stats(double &mac, double &conv, double &upload, double &pres);

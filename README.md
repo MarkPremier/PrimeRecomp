@@ -331,6 +331,15 @@ keeps registers within 16 bits before such stores (`PT_NO_LIMIT16=1`: as it was)
 `PT_CAMERA="x y z polygon yaw pitch"` looks from a fixed place, and
 `PT_CAMERA_SPIN=1` turns it, one angle a tick.
 
+**Full Screen HUD** (`hud`, `hud_scale`; `hud.cpp`): Full Screen has no control
+panel on the Mac. `draw_interface` and `update_interface` are hooked: in Full
+Screen the game's own `update_everything` draws the panel at the bottom of the
+Mac screen with presents held off, the pixels are kept, and what was there is put
+back. The host shows them in two halves in the bottom corners, black see-through.
+`PT_SHOT_WINDOW=1` adds screenshots of the window itself (`window_NNN.bmp`), the
+only ones with the panel in. The box for the selected inventory item shows only
+while there is one; `PT_HUD_ITEM=n` starts a level with item n.
+
 Mouse look reads raw motion
 (`SDL_HINT_MOUSE_RELATIVE_SCALING` 0) scaled by the monitor height / 480, so
 the turning speed no longer depends on the window size.

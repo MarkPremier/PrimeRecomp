@@ -35,6 +35,10 @@ bool smooth_textures_enabled();   /* Smooth Textures: distant floors and walls a
 void set_smooth_textures(bool on);
 void lines_smooth(int on);        /* the same for now, not saved (PT_BENCH) */
 int lines_threads(int n);   /* threads drawing big polygons (lines.cpp): 1 none, 0 automatic, -1 just ask */
+bool hud_enabled();               /* Full Screen HUD: the control panel over the full-screen view (hud.cpp) */
+void set_hud_enabled(bool on);
+double hud_scale();
+void init_hud();
 void init_widescreen();   /* widescreen.cpp: the host shows the widened 3D view beside the screen */
 extern bool world_shaded;       /* the game darkened the view (paused, or a dialog over it) */
 void world_drawn();             /* a tick's picture is drawn: play goes on */

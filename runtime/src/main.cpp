@@ -206,6 +206,7 @@ int main(int argc, char **argv) {
     res::init();
     host::init();
     init_widescreen();
+    init_hud();
     snd::init();
     start_interrupt_clock();
 

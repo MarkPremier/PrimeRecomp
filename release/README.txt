@@ -76,10 +76,13 @@ During a game (Left Alt is Command):
     Alt+Q               end the game and go back to the main menu (it asks
                         first), e.g. to change the Preferences
 
-Full screen: Preferences > Graphics > Window Size > Full Screen is the original
-view without the control panel at the bottom; the window then fills your
-monitor too. To fill the monitor with the control panel showing, press
-Alt+Enter (or set fullscreen = 1 in primetarget.ini, below).
+Full screen: with Preferences > Graphics > Window Size > Full Screen the view
+fills your monitor, with the control panel (health, weapon, ammunition, items,
+access cards) see-through in the bottom corners; the box for the selected
+inventory item appears when there is one. Untick Full Screen HUD beside
+it for the Mac's full screen, which had no panel. For the original layout with
+the panel under the view, choose 100% and press Alt+Enter (or set
+fullscreen = 1 in primetarget.ini, below).
 
 While the game window is active the mouse pointer stays inside it, as it did
 on the Mac's full screen. Alt+Tab to get the pointer back for other programs.
@@ -150,6 +153,9 @@ of a line to change that option:
     smooth_textures = 0     distant floors and walls as grainy as on the Mac
     smooth_close = 0        floors and walls near you in crisp squares
     smooth_movies = 0       the movies enlarged in blocks, as on the Mac
+    hud = 0                 Full Screen without the control panel (also the
+                            Full Screen HUD checkbox)
+    hud_scale = 1           a bigger panel in Full Screen (0.4 to 1; default 0.75)
     threads = 1             draw on one processor core (default: up to 8)
     scale = 3               a bigger window (480 lines times this; default 2)
     mouse_grab = 0          let the pointer leave the window
