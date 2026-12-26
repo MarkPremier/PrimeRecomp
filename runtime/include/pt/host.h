@@ -51,6 +51,11 @@ void set_hires_live(bool (*fn)());
 bool hires_stats(double &mac, double &conv, double &upload, double &pres);
 bool is_fullscreen();                      /* the window covers its monitor */
 void set_fullscreen(bool on);
+void screen_ready(bool full);              /* the game has its screen: show the window (start of play) */
+/* Escape and, while paused, Q: the function given says what the game is doing */
+enum class Play { Elsewhere, Playing, Paused };
+void set_play_state(Play (*fn)());
+void movie_shown();                        /* a movie frame was drawn: enlarge the screen smoothly for now */
 uint16_t modifiers();
 
 /* cursor */

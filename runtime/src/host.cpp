@@ -232,7 +232,7 @@ void init() {
     if (const char *s = option("PT_SCALE")) scale = atoi(s) > 0 ? atoi(s) : 2;
     choose_width();
     g_win = SDL_CreateWindow("Prime Target", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, g_w * scale, 480 * scale,
-                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN);
     if (!g_win) fatal("SDL_CreateWindow: %s", SDL_GetError());
     /* The game owned the whole screen on the Mac and draws its own pointer, so keep the
      * Windows pointer inside the window while it has focus (Alt+Tab leaves). mouse_grab = 0 turns it off. */
@@ -286,9 +286,23 @@ void post_event(const MacEvent &e) {
     if (g_events.size() < 64) g_events.push_back(e);
 }
 
+static Play (*g_play)() = nullptr;
+void set_play_state(Play (*fn)()) { g_play = fn; }
+
+/* Escape pauses the game and carries on; while it is paused Q ends it, asking first. Both are the
+ * game's own Command keys (Pause P, Quit Q). Elsewhere (menus, dialogs, movies) they are plain. */
+static bool pause_key(int code) {
+    Play s = g_play ? g_play() : Play::Elsewhere;
+    bool q = code == 0x0C && s == Play::Paused;
+    if (!(code == 0x35 && s != Play::Elsewhere) && !q) return false;
+    post_event({3, q ? 0x0Cu << 8 | 'q' : 0x23u << 8 | 'p', ticks(), (int16_t)g_my, (int16_t)g_mx, (uint16_t)(modifiers() | 0x0100)});
+    return true;
+}
+
 static void key_event(const SDL_KeyboardEvent &k, bool down) {
     int code = mac_keycode(k.keysym.scancode);
     if (code < 0) return;
+    if (down && !k.repeat && !(modifiers() & 0x0100) && pause_key(code)) return;
     bool was = (g_keys[code >> 3] >> (code & 7)) & 1;
     if (down) g_keys[code >> 3] |= (uint8_t)(1 << (code & 7));
     else g_keys[code >> 3] &= (uint8_t)~(1 << (code & 7));
@@ -401,7 +415,7 @@ static void run_script() {
         }
         if (x.op == "key") {
             int kc = key_code_named(x.key);
-            if (kc >= 0) {
+            if (kc >= 0 && !(!(modifiers() & 0x0100) && pause_key(kc >> 8))) {
                 post_event({3, (uint32_t)kc, ticks(), (int16_t)g_my, (int16_t)g_mx, modifiers()});
                 post_event({4, (uint32_t)kc, ticks(), (int16_t)g_my, (int16_t)g_mx, modifiers()});
             }
@@ -552,6 +566,18 @@ bool is_fullscreen() {
     if (getenv("PT_NO_FULLSCREEN")) return g_fake_fullscreen;
     return g_win && (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN_DESKTOP);
 }
+/* The window stays hidden until the game sets its screen up, a moment after starting, and by then
+ * its Window Size is known: a full-screen game covers the monitor from the first picture on (the
+ * intro movie used to run in a window). present() shows it anyway if that doesn't come. */
+void screen_ready(bool full) {
+    if (!g_win) return;
+    if (full) set_fullscreen(true);
+    SDL_ShowWindow(g_win);
+    SDL_RaiseWindow(g_win);
+}
+static uint64_t g_movie_until = 0;
+void movie_shown() { g_movie_until = SDL_GetTicks64() + 400; }
+
 void set_fullscreen(bool on) {
     if (!g_win || on == is_fullscreen()) return;
     logf(LOG_GFX, "window: %s\n", on ? "full screen" : "windowed");
@@ -671,6 +697,7 @@ void present(bool force) {
      * event pump would only add vsync waits; they keep menus, dialogs and movies on screen. */
     else if (now - g_last_present < 15 || now - last_forced < 100) return;
     g_last_present = now;
+    if (now > 5000 && (SDL_GetWindowFlags(g_win) & SDL_WINDOW_HIDDEN)) SDL_ShowWindow(g_win);
     auto st0 = std::chrono::steady_clock::now();
     qd::Screen sc = qd::screen();
     const uint8_t *fb = g_mem + sc.base;
@@ -809,6 +836,7 @@ void present(bool force) {
         SDL_RenderCopy(g_ren, g_hires_tex, nullptr, nullptr);   /* the logical g_w x 480, at the window's pixels */
     } else {
         SDL_UpdateTexture(g_tex, nullptr, g_rgba, g_w * 4);
+        SDL_SetTextureScaleMode(g_tex, now < g_movie_until ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         SDL_RenderCopy(g_ren, g_tex, nullptr, nullptr);
     }
     g_present_begin = std::chrono::steady_clock::now();

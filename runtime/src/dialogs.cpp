@@ -39,7 +39,7 @@ static std::string g_param[4];
 /* ---------- the port's own settings in Preferences > Graphics ----------
  * DITL 4001 (the Graphics pane, appended by the game's handle_switch) gains checkboxes:
  * "Smooth Motion" beside "Choose Monitor...", "Widescreen" beside "Hardware Acceleration" and
- * "Smooth Weapon" beside "Draw Every Other Line".
+ * "Smooth Weapon" beside "Draw Every Other Line"; "Smooth Textures" is under "Smooth Motion".
  * The game never sees them: clicks on them are handled here, and each choice is applied on OK
  * (item 1 of the Preferences dialog) and dropped on Cancel. */
 struct PortCheck {
@@ -52,7 +52,8 @@ struct PortCheck {
     int pending = -1;
 };
 static PortCheck g_checks[] = {
-    {"Smooth Motion", 206, 172, 224, 312, interpolation_enabled, set_interpolation},
+    {"Smooth Motion", 200, 172, 216, 312, interpolation_enabled, set_interpolation},
+    {"Smooth Textures", 217, 172, 233, 312, smooth_textures_enabled, set_smooth_textures},
     {"Widescreen", 178, 187, 196, 306, widescreen_enabled, set_widescreen},
     {"Smooth Weapon", 162, 187, 179, 306, smooth_weapon_enabled, set_smooth_weapon},
 };
@@ -97,12 +98,30 @@ constexpr int kGameSizes = 4;
 static const struct { const char *label; int lines; } kHiresSizes[] = {
     {"Full Screen 1080p", 1080},
     {"Full Screen 1440p", 1440},
+    {"Full Screen 4K", 2160},
 };
 constexpr int kHiresCount = (int)(sizeof kHiresSizes / sizeof kHiresSizes[0]);
 static uint32_t g_size_dlg = 0;   /* the dialog showing the pop-up */
 static int g_size_pending = -1;   /* lines chosen there, not yet applied (-1: none) */
 
+/* the keyboard dialog's Layout menu: its separator (item 6) becomes the port's layout (hooks.cpp) */
+static void patch_layout_menu(std::vector<uint8_t> &d) {
+    static const char label[] = "Modern (WASD)";
+    if (d.size() < 16) return;
+    size_t p = 14 + 1 + d[14];
+    for (int n = 1; p < d.size() && d[p]; n++, p += 1 + d[p] + 4) {
+        if (n != 6) continue;
+        if (d[p] != 1 || d[p + 1] != '-') return;
+        d[p] = (uint8_t)(sizeof label - 1);
+        d.erase(d.begin() + (long)p + 1);
+        d.insert(d.begin() + (long)p + 1, label, label + sizeof label - 1);
+        d[13] |= 1u << 6;   /* enabled */
+        return;
+    }
+}
+
 void patch_menu(int16_t id, std::vector<uint8_t> &d) {
+    if (id == 2005) { patch_layout_menu(d); return; }
     if (id != kSizeMenu || d.size() < 16) return;
     size_t p = 14 + 1 + d[14];          /* past the title */
     int n = 0;
@@ -221,7 +240,11 @@ void draw_control(uint32_t ch) {
         } else set_fg(p, fg);
         text_at(p, (r.left + r.right - tw) / 2, (r.top + r.bottom + a - d) / 2, title);
     } else if (proc == 1 || proc == 2) {    /* check box / radio */
-        fill_rect_solid(p, r, get_bg(p));
+        /* only as far as its title goes: the game's own boxes reach under the port's beside them
+         * (Hardware Acceleration, redrawn when Window Size changes, wiped part of Widescreen) */
+        Rect used = r;
+        used.right = (int16_t)std::min<int>(r.right, r.left + 18 + text_width(p, (const uint8_t *)title.data(), (int)title.size()));
+        fill_rect_solid(p, used, get_bg(p));
         int my = (r.top + r.bottom) / 2;
         Rect b{(int16_t)(my - 6), (int16_t)(r.left + 2), (int16_t)(my + 6), (int16_t)(r.left + 14)};
         fill_rect_solid(p, b, white);

@@ -603,6 +603,14 @@ extern "C" int pt_hook_render_screen(PPCContext *c) {
     using namespace pt;
     uint32_t p = ld32(kPlayerPtr);
     if ((int16_t)c->r[3] <= 0 || !p) return 0;
+    world_drawn();
+    /* PT_CAMERA="x y z polygon yaw pitch" (testing): look from there, wherever the player is */
+    static const char *fixed = getenv("PT_CAMERA");
+    if (int v[6]; fixed && sscanf(fixed, "%d %d %d %d %d %d", v, v + 1, v + 2, v + 3, v + 4, v + 5) == 6) {
+        st16(p + kPlCamXY, (uint16_t)v[0]); st16(p + kPlCamXY + 2, (uint16_t)v[1]); st16(p + kPlCamZ, (uint16_t)v[2]);
+        st16(p + kPlCamPoly, (uint16_t)v[3]); st16(p + kPlYaw, (uint16_t)v[4]); st16(p + kPlPitch, (uint16_t)v[5]);
+        if (getenv("PT_CAMERA_SPIN")) st16(p + kPlYaw, (uint16_t)((v[4] + ld32(ld32(kDynamicWorldPtr))) & 511));
+    }
     Camera now = read_camera();
     /* a jump (teleport, new level) starts the history again rather than blending across it:
      * faster than Aleph One's half a world unit a tick */
@@ -755,6 +763,96 @@ extern "C" int pt_hook_prelandscape(PPCContext *c) {
     return 1;
 }
 
+#ifdef PT_PLAIN_LEAVES
+extern "C" { int g_plain_leaves = 0; }   /* the hot leaves as lifted plainly (tools/recomp.py, localise) */
+#endif
+
+/* PT_BENCH=tick: once the world reaches that tick, draw the view turned to 32 directions, 6 times
+ * over, and report the median drawing time and a checksum of all the pictures, on one thread and
+ * on several; then exit. The checksums must agree: faster drawing may not change a pixel. A build
+ * with PT_PLAIN_LEAVES defined also draws with the hot functions as lifted plainly. (Separate runs
+ * don't compare: a mouse over the window turns the view.) */
+static void bench(PPCContext *c, uint32_t wv, uint32_t bitmap) {
+    using namespace pt;
+    uint8_t saved[0x70];
+    memcpy(saved, g_mem + wv, sizeof saved);
+    int width = (int16_t)ld16(bitmap), height = (int16_t)ld16(bitmap + 2), rb = (int16_t)ld16(bitmap + 4);
+    fprintf(stderr, "bench: %dx%d, %d bytes a row, tick %u\n", width, height, rb, g_cur.tick);
+    int yaw = g_cur.yaw;
+    static const char *const names[5] = {"plain", "one thread", "threads", "smooth, one thread", "smooth, threads"};
+    uint64_t want[32] = {0};
+    int bad = 0;
+    std::vector<uint8_t> first[2];   /* the first two directions' pictures, to show what differs */
+#ifdef PT_PLAIN_LEAVES
+    for (int mode = 0; mode < 5; mode++) {
+        g_plain_leaves = mode == 0;
+#else
+    for (int mode = 1; mode < 5; mode++) {
+#endif
+        lines_threads(mode == 2 || mode == 4 ? 0 : 1);
+        lines_smooth(mode >= 3);
+        if (mode == 3) memset(want, 0, sizeof want);   /* smoothed pictures are compared with each other */
+        std::vector<double> took;
+        for (int rep = 0; rep < 7; rep++)
+            for (int dir = 0; dir < 32; dir++) {
+                /* looking up and down as well, by the pitch of each direction in turn */
+                st16(wv + kVwYaw, (uint16_t)((yaw + dir * 16) & 511));
+                st16(wv + kVwPitch, (uint16_t)(((dir % 5) - 2) * 14 & 511));
+                st32(wv + kVwTicks, 0);
+                st16(PT_IMAGE_TOC - 29082, 0x1234);   /* the static effect's random seed (_randomize_...) */
+                uint32_t args[2] = {wv, bitmap};
+                auto t0 = clock_type::now();
+                g_between = true;
+                guest_call(c, g_tv_render_view, args, 2);
+                g_between = false;
+                double ms = std::chrono::duration<double, std::milli>(clock_type::now() - t0).count();
+                if (rep) { took.push_back(ms); continue; }   /* the first round warms up, and is checked */
+                uint64_t hash = 1469598103934665603ull;
+                for (int y = 0; y < height; y++) {
+                    const uint8_t *row = g_mem + ld32(bitmap + 26 + 4 * y);
+                    for (int x = 0; x + 8 <= rb; x += 8) {
+                        uint64_t v;
+                        memcpy(&v, row + x, 8);
+                        hash = (hash ^ v) * 1099511628211ull;
+                        hash ^= hash >> 29;
+                    }
+                }
+                if (dir < 2) {
+                    std::vector<uint8_t> now((size_t)rb * height);
+                    for (int y = 0; y < height; y++) memcpy(&now[(size_t)y * rb], g_mem + ld32(bitmap + 26 + 4 * y), rb);
+                    if (want[dir] && want[dir] != hash) {
+                        int n = 0, x0 = rb, x1 = 0, y0 = height, y1 = 0;
+                        for (int y = 0; y < height; y++)
+                            for (int x = 0; x < rb; x++)
+                                if (now[(size_t)y * rb + x] != first[dir][(size_t)y * rb + x]) {
+                                    n++;
+                                    x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+                                }
+                        fprintf(stderr, "bench: %d bytes differ, columns %d to %d, rows %d to %d\n", n, x0 / (rb / width),
+                                x1 / (rb / width), y0, y1);
+                        if (const char *dump = getenv("PT_BENCH_DUMP")) {   /* both pictures, as raw rows */
+                            for (int w = 0; w < 2; w++) {
+                                char path[600];
+                                snprintf(path, sizeof path, "%s/dir%d_%s.raw", dump, dir, w ? names[mode] : "first");
+                                if (FILE *f = fopen(path, "wb")) { fwrite((w ? now : first[dir]).data(), 1, now.size(), f); fclose(f); }
+                            }
+                        }
+                    }
+                    if (!want[dir]) first[dir] = now;
+                }
+                if (!want[dir]) want[dir] = hash;
+                else if (want[dir] != hash) { bad++; fprintf(stderr, "bench: %s: direction %d DIFFERS\n", names[mode], dir); }
+            }
+        std::sort(took.begin(), took.end());
+        fprintf(stderr, "bench: %s: median %.2f ms, 90%% within %.2f ms\n", names[mode], took[took.size() / 2],
+                took[took.size() * 9 / 10]);
+    }
+    fprintf(stderr, "bench: %s\n", bad ? "PICTURES DIFFER" : "all pictures the same");
+    memcpy(g_mem + wv, saved, sizeof saved);
+    fflush(stderr);
+    std::_Exit(bad ? 3 : 0);
+}
+
 /* top of the main loop's idle routine: draw a blended frame if one is due */
 extern "C" int pt_hook_idle_game_state(PPCContext *c) {
     using namespace pt;
@@ -774,6 +872,7 @@ extern "C" int pt_hook_idle_game_state(PPCContext *c) {
     double since_tick = std::chrono::duration<double>(now - g_tick_time).count();
     double since_frame = std::chrono::duration<double>(now - g_last_frame).count();
     if (since_tick > 2 * kTick) return 0;            /* paused, in a menu, or between levels */
+    if (world_shaded) return 0;                      /* just paused: leave the darkened picture up */
     clock_type::time_point shown = now;
     if (host::vsync_on()) {
         /* k refreshes after the last frame; start drawing only when it would just make it */
@@ -795,6 +894,8 @@ extern "C" int pt_hook_idle_game_state(PPCContext *c) {
     uint32_t wv = ld32(kWorldViewPtr), bitmap = ld32(kBitmapPtr);
     if (!wv || !bitmap || ld16(kScreenMode + 2) != 0) return 0;   /* normal display only */
     ensure_tvectors();
+    static const uint32_t bench_tick = getenv("PT_BENCH") ? (uint32_t)atoi(getenv("PT_BENCH")) : 0;
+    if (bench_tick && g_cur.tick >= bench_tick) bench(c, wv, bitmap);
     host::pump();   /* take in the newest mouse motion: frames wait on vsync, not on the event pump */
     g_pacer.begin(now, shown);
     Camera cam = blend(c, shown);

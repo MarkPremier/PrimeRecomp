@@ -16,6 +16,7 @@ Usage: python tools/recomp.py <image_dir> <out_dir>
 import bisect
 import json
 import os
+import re
 import struct
 import sys
 from collections import defaultdict
@@ -65,6 +66,24 @@ PATCHES = {
         (0x0103A268, 0x38600800, 0x38602000, 'allocate_texture_tables: scratch_table1 4096 entries (was 1024)'),
         (0x0103A278, 0x3C600001, 0x3C600002, 'allocate_texture_tables: precalculation table 34 x 4096 (high half)'),
         (0x0103A27C, 0x38638800, 0x38632000, 'allocate_texture_tables: precalculation table 34 x 4096 (low half)'),
+        # A sprite's edges are kept within +-32767 but its width and height, the differences, were cut
+        # to 16 bits: something in the player's face at 1440 lines came out over 32767 tall, so
+        # negative, and was drawn into rows far off the screen (garbage, then a crash). The
+        # registers have room for them: extsh becomes mr.
+        (0x0103AF70, 0x7F290734, 0x7F29CB78, 'texture_rectangle: width, in 32 bits'),
+        (0x0103AF88, 0x7F0A0734, 0x7F0AC378, 'texture_rectangle: height, in 32 bits'),
+        (0x0103AFD8, 0x7F540735, 0x7F54D379, 'texture_rectangle: columns cut off at the left, in 32 bits'),
+        (0x0103AFE0, 0x7F540734, 0x7F54D378, 'texture_rectangle: the same, in 32 bits'),
+        (0x0103B000, 0x7F540735, 0x7F54D379, 'texture_rectangle: columns cut off at the right, in 32 bits'),
+        (0x0103B018, 0x7F540735, 0x7F54D379, 'texture_rectangle: rows cut off at the top, in 32 bits'),
+        (0x0103B020, 0x7F540734, 0x7F54D378, 'texture_rectangle: the same, in 32 bits'),
+        (0x0103B03C, 0x7F540735, 0x7F54D379, 'texture_rectangle: rows cut off at the bottom, in 32 bits'),
+        (0x0103B224, 0x7F470734, 0x7F47D378, 'texture_rectangle: rows above the first drawn one, in 32 bits'),
+        (0x0103B240, 0x7F5A0734, 0x7F5AD378, 'texture_rectangle: the same, in 32 bits'),
+        (0x0103B270, 0x7F5A0734, 0x7F5AD378, 'texture_rectangle: rows below the last drawn one, in 32 bits'),
+        # The keyboard dialog's Layout menu: five layouts, a separator, Custom. The port's "Modern
+        # (WASD)" takes the separator's place (dialogs.cpp, hooks.cpp), so six can be chosen.
+        (0x01010F9C, 0x2C030005, 0x2C030006, 'configure_key_setup: six keyboard layouts (was 5)'),
         (0x0103F3F8, 0x3860079E, 0x3860401E, 'initialize_screen: world bitmap header, 4096 row pointers (was 480)'),
     ],
 }
@@ -85,6 +104,10 @@ HOOKS = {
         0x01009E08: 'pt_hook_save_level',
         0x01031AD4: 'pt_hook_update_view_data',  # interp.cpp: pitch between whole angles
         0x0103E2D4: 'pt_hook_prelandscape',      # interp.cpp: the sky turns between whole angles
+        0x0103AE2C: 'pt_hook_texture_rectangle', # hooks.cpp: PT_SPRITE_SCALE, a test of huge sprites
+        0x01046F94: 'pt_hook_set_default_keys',  # hooks.cpp: the Modern (WASD) keyboard layout
+        0x01046F0C: 'pt_hook_find_key_setup',
+        0x0102C6A4: 'pt_hook_default_input',     # hooks.cpp: ... and mouse look, on a first run
         0x01049D2C: 'pt_hook_weapon_display',    # interp.cpp: weapon animations once a tick; Smooth Weapon
     },
 }
@@ -213,6 +236,7 @@ class FuncLifter:
                 self.lines = [f'    ppc_fatal("unlifted instruction %08X at %08X", 0x{w:08X}u, 0x{pc:08X}u);']
             if pc in self.labels:
                 body.append(f'L_{pc:08X}:')
+            body.extend(f'    pt_limit16(c, {r});' for r in LIMITS.get(self.img.meta.get('sha1'), {}).get(pc, ()))
             body.extend(self.lines)
         return body
 
@@ -497,6 +521,92 @@ class FuncLifter:
 
 
 # --------------------------------------------------------------------------
+# hot leaves: registers in locals
+# --------------------------------------------------------------------------
+# The texture mapper's line functions and table builders: loops that call nothing and only read
+# tables and textures and write pixels, tables and their own stack. Lifted plainly every register
+# is a field of PPCContext, which each pixel written might alias, so the compiler reloads and
+# stores them all the way through. Here they are locals: loaded on entry, the changed ones stored
+# on return (the condition register's and carry's values are dead by the calling convention).
+# Their loops end by themselves, so they take no interrupts, and the globals they read through the
+# TOC don't change under them, so those are read once.
+LOCAL_RANGES = {
+    'b820f52ef26e845553776e7d4e4b93d1a10175ea': [
+        (0x0103B490, 0x0103E4F8),   # the ..._lines8/16/32, _pretexture_... and _prelandscape_...
+        (0x0103E4F8, 0x0103E794),   # the polygon edge tables
+    ],
+}
+
+
+# Of those, the line functions whose lines can be drawn apart (runtime/src/lines.cpp): bit 0
+# columns (else rows), bit 1 solid textures at 32 bits, bit 2 the same at 16 (Smooth Textures can
+# draw those). The tint and static ones lay their tables out differently and are rare.
+LINE_FUNCS = {
+    'b820f52ef26e845553776e7d4e4b93d1a10175ea': {
+        0x0103B490: 0, 0x0103B534: 0, 0x0103B5E4: 0, 0x0103B6B8: 1, 0x0103BADC: 1,   # 8 bits
+        0x0103C128: 4, 0x0103C1D8: 0, 0x0103C290: 0, 0x0103C374: 5, 0x0103C7E4: 1,   # 16
+        0x0103CE68: 2, 0x0103CF18: 0, 0x0103CFD0: 0, 0x0103D0B4: 3, 0x0103D524: 1,   # 32
+    },
+}
+
+
+# Before these instructions, registers limited to 16-bit values (pt_limit16, runtime/src/hooks.cpp).
+# build_render_object stores an object's edges on the screen in 16 bits without a check: something
+# beside the player and almost level with them lies up to 40 times the view's scale away, which at
+# 1440 lines is past 32767, so it wrapped round and a flag out of view was drawn right across it
+# for a frame. Limited, both edges are the same and the function leaves the sprite out.
+LIMITS = {
+    'b820f52ef26e845553776e7d4e4b93d1a10175ea': {
+        0x01034140: (6, 7), 0x0103415C: (8, 5),                                  # sprites: left, right; top, bottom
+        0x01033A78: (0,), 0x01033AA0: (0,), 0x01033ACC: (0,), 0x01033AF4: (0,),   # solid objects
+        0x01033EDC: (0,), 0x01033F04: (4,), 0x01033F34: (4,), 0x01033F5C: (4,),   # doors
+    },
+}
+
+
+def localise(body, addr):
+    """The body of a leaf function with its registers in local variables."""
+    out, toc = [], {}
+    changed, used, crs = set(), set(), set()
+    for line in body:
+        # stmw / lmw loops
+        m = re.match(r'\s*\{ uint32_t ea = (.*?); for \(int i = (\d+); i < 32; i\+\+, ea \+= 4\) (.*) \}$', line)
+        if m:
+            out.append(f'    {{ uint32_t ea = {m[1]};')
+            for i in range(int(m[2]), 32):
+                out.append(f'      {m[3].replace("c->r[i]", f"c->r[{i}]")} ea += 4;')
+            out.append('    }')
+            continue
+        m = re.match(r'(\s*)\{ uint32_t ea = c->r\[2\] \+ \(uint32_t\)(-?\d+); (c->r\[\d+\]) = ld32\(ea\); \}$', line)
+        if m:
+            name = f'toc_{m[2].replace("-", "m")}'
+            toc[name] = m[2]
+            line = f'{m[1]}{m[3]} = {name};'
+        out.append(line)
+    text = '\n'.join(out).replace('PT_SAFEPOINT(); ', '')
+    text = re.sub(r'cr_set_(signed|unsigned)\(c, (\d), ', r'PTL_CR_\1(\2, ', text)
+    text = re.sub(r'cr0_rec\(c, ', 'PTL_CR_signed(0, (int32_t)', text)
+    text = re.sub(r'(PTL_CR_signed\(0, \(int32_t\)c->r\[\d+\])\)', r'\1, 0)', text)
+    text = re.sub(r'\bsraw\(c, ', 'ptl_sraw(&xer_ca, ', text)
+    for f in re.findall(r'PTL_CR_\w+\((\d)', text) + re.findall(r'c->cr\[(\d)\]', text):
+        crs.add(int(f))
+    text = re.sub(r'c->cr\[(\d)\]\.(lt|gt|eq)', r'cr\1_\2', text)
+    text = text.replace('c->xer_ca', 'xer_ca')
+    changed = {int(r) for r in re.findall(r'c->r\[(\d+)\] = ', text)}
+    used = {int(r) for r in re.findall(r'c->r\[(\d+)\]', text)}
+    text = re.sub(r'c->r\[(\d+)\]', r'r\1', text)
+    text = re.sub(r'\b(ld8|ld16|ld32|st8|st16|st32)\(', r'\1m(mem, ', text)
+    done = ' '.join(f'c->r[{r}] = r{r};' for r in sorted(changed))
+    text = re.sub(r'\breturn;', f'{{ {done} return; }}', text)
+    if re.search(r'\bc->(?!r\[\d+\] = r\d+;)|\(c[,)]', text):
+        raise SystemExit(f'{addr:#x}: not a plain leaf, cannot keep its registers in locals')
+    head = ['    uint8_t *const mem = g_mem;', '    uint32_t xer_ca = 0; (void)xer_ca;']
+    head += [f'    uint32_t r{r} = c->r[{r}];' for r in sorted(used)]
+    head += [f'    int cr{f}_lt = 0, cr{f}_gt = 0, cr{f}_eq = 0; (void)cr{f}_lt; (void)cr{f}_gt; (void)cr{f}_eq;' for f in sorted(crs)]
+    head += [f'    const uint32_t {n} = ld32(c->r[2] + (uint32_t){k});' for n, k in toc.items()]
+    return head + text.split('\n')
+
+
 def main():
     img_dir, out = sys.argv[1], sys.argv[2]
     img = Image(img_dir)
@@ -514,12 +624,17 @@ def main():
     os.makedirs(out, exist_ok=True)
     errors = []
     bodies = []
+    plain = {}   # the localised leaves as lifted plainly, for checking them (PT_PLAIN_LEAVES builds)
     for s, e, name in funcs:
         fl = FuncLifter(img, s, e, name, starts, jt.get(s, ()))
         body = fl.lift()
+        if any(lo <= s < hi for lo, hi in LOCAL_RANGES.get(img.meta.get('sha1'), ())):
+            plain[s] = body
+            body = ['#ifdef PT_PLAIN_LEAVES', f'    if (g_plain_leaves) {{ fn_{s:08X}_plain(c); return; }}', '#endif'] + localise(body, s)
         errors += [f'{name or "?"} {x}' for x in fl.errors]
         bodies.append((s, e, name, body))
     hooks = HOOKS.get(img.meta.get('sha1'), {})
+    lines = LINE_FUNCS.get(img.meta.get('sha1'), {})
     for a, h in hooks.items():
         if a not in starts:
             raise SystemExit(f'hook {h} at {a:#x} is not a function start')
@@ -531,6 +646,8 @@ def main():
         fh.write('uint32_t ppc_timebase_lo(void);\nuint32_t ppc_timebase_hi(void);\n')
         for s, e, name, _ in bodies:
             fh.write(f'void fn_{s:08X}(PPCContext *c);{f" /* {name} */" if name else ""}\n')
+        fh.write('void pt_limit16(PPCContext *c, int reg);   /* runtime/src/hooks.cpp */\n')
+        fh.write('void pt_lines(PPCContext *c, PPCFunc body, int kind);   /* runtime/src/lines.cpp */\n')
         for a, hook in sorted(hooks.items()):
             fh.write(f'int {hook}(PPCContext *c);   /* native hook (runtime/src) */\n')
             fh.write(f'void fn_{a:08X}_orig(PPCContext *c);   /* the hooked function\'s own body */\n')
@@ -547,12 +664,20 @@ def main():
             fh.write('#ifndef PT_FN_ENTER\n#define PT_FN_ENTER(addr)\n#endif\n')
             fh.write('#pragma warning(disable: 4102 4146)\n\n')
             for s, e, name, body in bodies[i:i + FUNCS_PER_FILE]:
+                if s in plain:
+                    fh.write(f'#ifdef PT_PLAIN_LEAVES\nextern int g_plain_leaves;\nstatic void fn_{s:08X}_plain(PPCContext *c) {{\n'
+                             + '\n'.join(plain[s]) + '\n}\n#endif\n')
                 if s in hooks:
                     # the hook may run the original itself: fn_X_orig is the untouched body
                     fh.write(f'/* {name} [{s:08X}-{e:08X}): hooked by {hooks[s]} */\n'
                              f'void fn_{s:08X}(PPCContext *c) {{\n    PT_FN_ENTER(0x{s:08X}u);\n'
                              f'    if ({hooks[s]}(c)) return;\n    fn_{s:08X}_orig(c);\n}}\n\n')
                     fh.write(f'void fn_{s:08X}_orig(PPCContext *c) {{\n')
+                elif s in lines:
+                    fh.write(f'static void fn_{s:08X}_lines(PPCContext *c);\n/* {name} [{s:08X}-{e:08X}) */\n'
+                             f'void fn_{s:08X}(PPCContext *c) {{\n    PT_FN_ENTER(0x{s:08X}u);\n'
+                             f'    pt_lines(c, fn_{s:08X}_lines, {lines[s]});\n}}\n\n'
+                             f'static void fn_{s:08X}_lines(PPCContext *c) {{\n')
                 else:
                     fh.write(f'/* {name or "(runtime)"} [{s:08X}-{e:08X}) */\nvoid fn_{s:08X}(PPCContext *c) {{\n')
                     fh.write(f'    PT_FN_ENTER(0x{s:08X}u);\n')

@@ -8,6 +8,8 @@
  */
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "pt/cinepak.h"
+#include "pt/host.h"
 #include "pt/qd.h"
 #include "pt/runtime.h"
 #include "pt/vfs.h"
@@ -43,7 +46,8 @@ struct Movie {
     size_t next = 0;            /* next video sample to decode */
     bool playing = false, decoded_any = false;
     double start_host = 0, pos = 0;   /* pos: movie time when not playing */
-    uint32_t pixels = 0;        /* guest 32-bit frame buffer */
+    uint32_t pixels = 0;        /* guest 32-bit frame buffer, as big as it is shown */
+    int pix_w = 0, pix_h = 0;
 };
 static std::map<uint32_t, std::unique_ptr<Movie>> g_movies;   /* guest Movie handle -> state */
 
@@ -192,7 +196,7 @@ static bool load(Movie &m, const std::vector<uint8_t> &moov) {
     m.natural = {0, 0, (int16_t)m.height, (int16_t)m.width};
     m.box = m.natural;
     m.dec.reset(m.width, m.height);
-    if (m.width && m.height) m.pixels = guest_alloc((uint32_t)m.width * m.height * 4, true);
+    if (m.width && m.height) { m.pixels = guest_alloc((uint32_t)m.width * m.height * 4, true); m.pix_w = m.width; m.pix_h = m.height; }
     logf(LOG_GFX, "movie: %dx%d, %zu frames, %.1f s, audio %zu samples @ %.0f Hz\n", m.width, m.height, m.video.size(),
          m.duration, m.audio.size(), m.rate);
     return true;
@@ -200,20 +204,77 @@ static bool load(Movie &m, const std::vector<uint8_t> &moov) {
 
 static double movie_time(const Movie &m) { return m.playing ? m.pos + (now_s() - m.start_host) : m.pos; }
 
+/* xRGB pixels, w x h, to dw x dh big-endian xRGB at `out`, by Catmull-Rom splines both ways */
+static void enlarge(const std::vector<uint32_t> &src, int w, int h, int dw, int dh, uint8_t *out) {
+    struct Tap { int at[4]; int k[4]; };   /* source pixels and weights, in 4096ths */
+    auto taps = [](int n, int dn) {
+        std::vector<Tap> v((size_t)dn);
+        for (int i = 0; i < dn; i++) {
+            double p = (i + 0.5) * n / dn - 0.5, b = floor(p), t = p - b;
+            double k[4] = {-0.5 * t + t * t - 0.5 * t * t * t, 1 - 2.5 * t * t + 1.5 * t * t * t,
+                           0.5 * t + 2 * t * t - 1.5 * t * t * t, -0.5 * t * t + 0.5 * t * t * t};
+            for (int j = 0; j < 4; j++) {
+                v[i].at[j] = std::min(n - 1, std::max(0, (int)b - 1 + j));
+                v[i].k[j] = (int)lround(k[j] * 4096);
+            }
+        }
+        return v;
+    };
+    std::vector<Tap> tx = taps(w, dw), ty = taps(h, dh);
+    std::vector<int> mid((size_t)dw * h * 3);   /* across first */
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < dw; x++) {
+            int c[3] = {0, 0, 0};
+            for (int j = 0; j < 4; j++) {
+                uint32_t p = src[(size_t)y * w + tx[x].at[j]];
+                int k = tx[x].k[j];
+                c[0] += (int)(p >> 16 & 255) * k; c[1] += (int)(p >> 8 & 255) * k; c[2] += (int)(p & 255) * k;
+            }
+            for (int j = 0; j < 3; j++) mid[((size_t)y * dw + x) * 3 + j] = c[j] >> 6;
+        }
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++, out += 4) {
+            out[0] = 0;
+            for (int j = 0; j < 3; j++) {
+                int c = 0;
+                for (int i = 0; i < 4; i++) c += mid[((size_t)ty[y].at[i] * dw + x) * 3 + j] * ty[y].k[i];
+                c = (c + (1 << 17)) >> 18;
+                out[1 + j] = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+            }
+        }
+}
+
 static void draw(Movie &m) {
     if (!m.pixels || !m.port || !m.decoded_any) return;
+    /* The movies are 320x240 and the game shows them at twice that: enlarge them with a smooth
+     * (Catmull-Rom) filter instead of doubling pixels, and have the host scale the rest smoothly */
+    static const bool smooth = [] { const char *v = option("PT_SMOOTH_MOVIES"); return !(v && *v == '0'); }();
     auto &fr = m.dec.frame();
-    for (size_t i = 0; i < fr.size(); i++) st32(m.pixels + 4 * (uint32_t)i, fr[i]);
+    int w = m.box.right - m.box.left, h = m.box.bottom - m.box.top;
+    if (!smooth || w < m.width || h < m.height || w > 2048 || h > 2048) { w = m.width; h = m.height; }
+    if (w != m.pix_w || h != m.pix_h) {
+        guest_free(m.pixels);
+        m.pixels = guest_alloc((uint32_t)w * h * 4, true);
+        m.pix_w = w;
+        m.pix_h = h;
+        if (!m.pixels) return;
+    }
+    if (w == m.width && h == m.height) {
+        for (size_t i = 0; i < fr.size(); i++) st32(m.pixels + 4 * (uint32_t)i, fr[i]);
+    } else {
+        enlarge(fr, m.width, m.height, w, h, g_mem + m.pixels);
+    }
+    if (smooth) host::movie_shown();
     Surface s;
     s.base = m.pixels;
-    s.row_bytes = (uint32_t)m.width * 4;
+    s.row_bytes = (uint32_t)w * 4;
     s.depth = 32;
-    s.bounds = m.natural;
+    s.bounds = {0, 0, (int16_t)h, (int16_t)w};
     s.color_port = true;
     uint32_t saved = current_port();
     set_current_port(m.port);
     Surface d = surface_of_port(m.port);
-    copy_bits(s, d, m.natural, m.box, 64 /* ditherCopy */, port_clip(m.port));
+    copy_bits(s, d, s.bounds, m.box, 64 /* ditherCopy */, port_clip(m.port));
     set_current_port(saved);
 }
 

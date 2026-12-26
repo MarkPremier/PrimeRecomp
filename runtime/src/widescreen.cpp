@@ -24,6 +24,7 @@
 #include "pt/ppc.h"
 #include "pt/qd.h"
 #include "pt/runtime.h"
+#include "pt/ui.h"
 
 namespace {
 
@@ -65,10 +66,14 @@ int hires_h() {
     }
     return g_hires_h;
 }
-int hires_w() {
-    int w = (int)((double)hires_h() * (640 + 2 * ext()) / 480 + 0.5);
-    return w > 4096 ? 4096 : w;
+/* The view's own lines and columns. A Mac pixel map's rows hold at most 0x3FFF bytes, 4095 pixels
+ * at 32 bits, so a view wider than that (2160 lines on a 21:9 monitor) gets fewer lines instead */
+constexpr int kMaxHiresW = 4088;
+int hires_view_h() {
+    int most = kMaxHiresW * 480 / (640 + 2 * ext());
+    return hires_h() < most ? hires_h() : most;
 }
+int hires_w() { return (int)((double)hires_view_h() * (640 + 2 * ext()) / 480 + 0.5); }
 bool hires(int size) {
     return hires_h() > 0 && size == 0 && ld8(kScreenMode + 4) != 0 && ld16(kScreenMode + 2) == 0;
 }
@@ -120,7 +125,7 @@ void capture_sides(bool mac_copy = true) {   /* mac_copy: this frame also refres
     int16_t top, left, bottom, right;
     dest_frame(size, top, left, bottom, right);
     int sw = s.bounds.right - s.bounds.left, sh = s.bounds.bottom - s.bounds.top;
-    bool hi = hires(size) && sw == hires_w() && sh == hires_h();
+    bool hi = hires(size) && sw == hires_w() && sh == hires_view_h();
     if (!hi && (sw != right - left || sh != bottom - top)) return;
     uint32_t lut[256];
     if (s.depth == 8) {
@@ -202,11 +207,12 @@ extern "C" int pt_hook_calc_dest_frame(PPCContext *c) {
     int size = (int16_t)c->r[3];
     uint32_t rect = c->r[5];
     uint32_t lr = c->lr;
+    if (lr == 0x0103F62C) host::screen_ready(size == 0);   /* initialize_screen: the saved Window Size is in */
     fn_0103E9B0_orig(c);
     if (hires(size) && !frame_on_mac_screen(lr)) {
         st16(rect + 0, 0);
         st16(rect + 2, 0);
-        st16(rect + 4, (uint16_t)hires_h());
+        st16(rect + 4, (uint16_t)hires_view_h());
         st16(rect + 6, (uint16_t)hires_w());
     } else if (widened(size)) {
         st16(rect + 2, (uint16_t)((int16_t)ld16(rect + 2) - ext()));
@@ -315,10 +321,53 @@ extern "C" int pt_hook_update_screen(PPCContext *c) {
     return 1;
 }
 
+namespace {
+bool g_paused = false;
+std::chrono::steady_clock::time_point g_last_world;   /* when a picture of the world last went up */
+
+/* what pausing looks like: the game only darkened the view (and hid that the mouse is free) */
+void draw_paused() {
+    static const char *const lines[] = {"Paused", "Esc: carry on     Q: end the game"};
+    uint32_t port = wm::front_window();
+    if (!port) return;
+    uint32_t saved = qd::current_port();
+    qd::set_current_port(port);
+    st16(port + qd::port::txFont, 0); st16(port + qd::port::txSize, 12); st8(port + qd::port::txFace, 0); st16(port + qd::port::txMode, 1);
+    int mid = (int16_t)ld16(kScreenMode) == 0 ? 240 : 160;
+    qd::Rect box{(int16_t)(mid - 28), 190, (int16_t)(mid + 28), 450};
+    qd::fill_rect_solid(port, box, {0xFFFF, 0xFFFF, 0xFFFF});
+    qd::fill_rect_solid(port, {(int16_t)(box.top + 1), (int16_t)(box.left + 1), (int16_t)(box.bottom - 1), (int16_t)(box.right - 1)}, {0, 0, 0});
+    for (int i = 0; i < 6; i += 2) st16(port + qd::port::rgbFgColor + i, 0xFFFF);
+    for (int i = 0; i < 2; i++) {
+        int len = (int)strlen(lines[i]), w = qd::text_width(port, (const uint8_t *)lines[i], len);
+        st16(port + qd::port::pnLoc, (uint16_t)(mid - 7 + 22 * i));
+        st16(port + qd::port::pnLoc + 2, (uint16_t)(320 - w / 2));
+        qd::draw_text(port, (const uint8_t *)lines[i], len);
+    }
+    for (int i = 0; i < 6; i += 2) st16(port + qd::port::rgbFgColor + i, 0);
+    qd::set_current_port(saved);
+}
+}  // namespace
+
+namespace pt {
+/* The game darkened its picture (a pause or a dialog): Smooth Motion must not draw over it. */
+bool world_shaded = false;
+void world_drawn() {   /* a tick's own picture is going up: play goes on */
+    world_shaded = g_paused = false;
+    g_last_world = std::chrono::steady_clock::now();
+}
+}  // namespace pt
+
 extern "C" int pt_hook_darken_world_window(PPCContext *c) {
+    uint32_t lr = c->lr;
     refresh_mac_copy(c);
     fn_0103EF64_orig(c);
     shade_sides(false);
+    world_shaded = true;
+    if (lr == 0x0100D5A0) {   /* pause_game */
+        g_paused = true;
+        draw_paused();
+    }
     return 1;
 }
 
@@ -337,6 +386,13 @@ namespace pt {
 void init_widescreen() {
     host::set_sides_live(sides_live);
     host::set_hires_live(hires_live);
+    host::set_play_state([] {
+        if (game_state() != kGameInProgress) return host::Play::Elsewhere;
+        if (g_paused) return host::Play::Paused;
+        /* a dialog over the game stops its pictures, and Escape there is the dialog's */
+        auto quiet = std::chrono::steady_clock::now() - g_last_world;
+        return !world_shaded && quiet < std::chrono::milliseconds(250) ? host::Play::Playing : host::Play::Elsewhere;
+    });
     if (hires_h()) logf(LOG_GFX, "hires: 3D view %d lines tall in Full Screen\n", hires_h());
 }
 
@@ -354,7 +410,7 @@ void set_widescreen(bool on) {
     logf(LOG_GFX, "widescreen %s\n", on ? "on" : "off");
 }
 
-/* Preferences > Graphics > Window Size "Full Screen 1080p" / "1440p" (dialogs.cpp) */
+/* Preferences > Graphics > Window Size "Full Screen 1080p" / "1440p" / "4K" (dialogs.cpp) */
 int hires_lines() { return hires_h(); }
 void set_hires_lines(int lines) {
     if (lines <= 480) lines = 0;

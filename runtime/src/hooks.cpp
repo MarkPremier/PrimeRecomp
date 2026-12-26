@@ -13,6 +13,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdlib>
+#include <cstring>
 
 #include "pt/host.h"
 #include "pt/ppc.h"
@@ -175,4 +176,83 @@ extern "C" int pt_hook_place_revisited(PPCContext *c) {
 extern "C" int pt_hook_save_level(PPCContext *c) {
     int16_t level = (int16_t)c->r[3];
     return level < 0 || level >= kRevisitRecords;   /* skip: no record to keep it in */
+}
+
+/* ---------- the Modern (WASD) keyboard layout ----------
+ * The game's five layouts date from before mouse look (Standard is Marathon's keypad one). This
+ * is a sixth, in the place of the separator in the keyboard dialog's Layout menu (patch_menu in
+ * dialogs.cpp), and with the mouse turned on it is what a new player starts with. Saved settings
+ * are left alone, and controls = original keeps the Mac's defaults. */
+namespace {
+constexpr int kModernLayout = 5, kKeyCount = 24;
+/* Mac key codes, in the order of the input preferences */
+constexpr uint8_t kModernKeys[kKeyCount] = {
+    0x0D, 0x01,              /* forward, backward: W S */
+    0x7B, 0x7C,              /* turn left, right: arrows (the mouse turns too) */
+    0x00, 0x02,              /* slide left, right: A D */
+    0x31, 0x3B,              /* jump, crouch: Space, Control */
+    0x7E, 0x7D, 0x4C,        /* look up, down: arrows; ahead: keypad Enter */
+    0x59, 0x5C, 0x53, 0x55,  /* look up-left, up-right, down-left, down-right: keypad 7 9 1 3 */
+    0x06, 0x07,              /* glance left, right: Z X */
+    0x37, 0x38, 0x3A,        /* sidestep, run, look (held): Left Alt, Shift, Right Alt */
+    0x0E, 0x30, 0x32,        /* action: E; map: Tab; microphone: ` */
+    0x03,                    /* fire: F (and the mouse button) */
+};
+}  // namespace
+
+/* set_default_keys(short *keys, short layout) */
+extern "C" int pt_hook_set_default_keys(PPCContext *c) {
+    if ((int16_t)c->r[4] != kModernLayout) return 0;
+    for (int i = 0; i < kKeyCount; i++) st16(c->r[3] + 2 * i, kModernKeys[i]);
+    return 1;
+}
+
+/* short find_key_setup(short *keys): which layout these keys are, -1 for none */
+extern "C" int pt_hook_find_key_setup(PPCContext *c) {
+    for (int i = 0; i < kKeyCount; i++)
+        if (ld16(c->r[3] + 2 * i) != kModernKeys[i]) return 0;
+    c->r[3] = kModernLayout;
+    return 1;
+}
+
+/* default_input_preferences(prefs): no saved controls. prefs: short device (0 keyboard, 1 mouse
+ * looks), then the keys */
+extern "C" int pt_hook_default_input(PPCContext *c) {
+    uint32_t prefs = c->r[3];
+    const char *v = pt::option("PT_CONTROLS");
+    if (v && strcmp(v, "original") == 0) return 0;
+    st16(prefs, 1);
+    for (int i = 0; i < kKeyCount; i++) st16(prefs + 2 + 2 * i, kModernKeys[i]);
+    pt::logf(pt::LOG_GFX, "controls: starting with the modern layout and mouse look\n");
+    return 1;
+}
+
+/* texture_rectangle(rectangle, screen, view): a sprite. PT_SPRITE_SCALE=N draws every one N times
+ * as big about its middle, with the limits build_render_object keeps to, as if it were in the
+ * player's face: at 1440 lines such sprites are taller than 32767 (recomp.py's PATCHES). */
+extern "C" int pt_hook_texture_rectangle(PPCContext *c) {
+    static const int scale = [] { const char *v = getenv("PT_SPRITE_SCALE"); return v ? atoi(v) : 0; }();
+    if (scale < 2) return 0;
+    uint32_t r = c->r[3];
+    for (int axis = 0; axis < 2; axis++) {   /* x0 +6, y0 +8, x1 +10, y1 +12 */
+        int a = (int16_t)ld16(r + 6 + 2 * axis), b = (int16_t)ld16(r + 10 + 2 * axis), mid = (a + b) / 2;
+        auto pin = [](int v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; };
+        st16(r + 6 + 2 * axis, (uint32_t)pin(mid + (a - mid) * scale));
+        st16(r + 10 + 2 * axis, (uint32_t)pin(mid + (b - mid) * scale));
+    }
+    return 0;
+}
+
+/* recomp.py's LIMITS: keep a register within 16 bits before the game stores it in them */
+extern "C" void pt_limit16(PPCContext *c, int reg) {
+    int32_t v = (int32_t)c->r[reg];
+    if (v >= -32768 && v <= 32767) return;
+    static const bool off = getenv("PT_NO_LIMIT16") != nullptr;   /* testing: as the game had it */
+    static int told = 0;
+    if (told < 200) {
+        told++;
+        uint32_t view = ld32(0x01145918);
+        pt::logf(pt::LOG_GFX, "object edge %d beyond 16 bits, yaw %d\n", v, (int16_t)ld16(view + 0x2A));
+    }
+    if (!off) c->r[reg] = (uint32_t)(v < 0 ? -32768 : 32767);
 }

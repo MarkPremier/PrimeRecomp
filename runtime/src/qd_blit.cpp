@@ -26,7 +26,7 @@ void copy_bits(const Surface &src, const Surface &dst, Rect sr, Rect dr, int mod
     if (rect_empty(c)) return;
     int sw = sr.right - sr.left, sh = sr.bottom - sr.top, dw = dr.right - dr.left, dh = dr.bottom - dr.top;
     bool scaled = sw != dw || sh != dh;
-    int m = mode & 0x3F;               /* drop ditherCopy (64) */
+    int m = mode & 0x3F;               /* ditherCopy (64) counts only for direct colour to 256, below */
     bool transparent = m == 36;
     if (m >= 8 && m < 32) m &= 7;      /* pattern modes are invalid here; treat as source modes */
     if (m >= 32 && !transparent) m = 0; /* arithmetic modes approximated by srcCopy */
@@ -124,6 +124,45 @@ void copy_bits(const Surface &src, const Surface &dst, Rect sr, Rect dr, int mod
             }
             inv_key = key;
         }
+    }
+
+    /* ditherCopy, direct colour to 256: spread each pixel's error over its neighbours (Floyd and
+     * Steinberg's shares, every other row right to left), as Color QuickDraw did in its way. The
+     * nearest colour alone turned the movies' skies and deserts green and brown. */
+    if ((mode & 64) && use_inv && m == 0) {
+        auto t = read_ctab(dst.ctab);
+        int pal[256][3] = {};
+        for (int i = 0; i < 256 && i < (int)t.size(); i++) { pal[i][0] = t[i].r >> 8; pal[i][1] = t[i].g >> 8; pal[i][2] = t[i].b >> 8; }
+        int w = c.right - c.left;
+        std::vector<int> cur((size_t)(w + 2) * 3), next((size_t)(w + 2) * 3);   /* errors, in 16ths */
+        for (int y = c.top; y < c.bottom; y++) {
+            int sy = sr.top + (int)((int64_t)(y - dr.top) * sh / dh) - src.bounds.top;
+            std::fill(next.begin(), next.end(), 0);
+            bool back = (y - c.top) & 1;
+            int step = back ? -3 : 3;
+            for (int i = 0; i < w; i++) {
+                int x = back ? w - 1 - i : i;
+                int sx = sr.left + (int)((int64_t)(c.left + x - dr.left) * sw / dw) - src.bounds.left;
+                if (sx < 0 || sy < 0) continue;
+                uint32_t sp = get_pixel(src, sx, sy);
+                int want[3];
+                if (src.depth == 16) { want[0] = ((sp >> 10) & 31) * 255 / 31; want[1] = ((sp >> 5) & 31) * 255 / 31; want[2] = (sp & 31) * 255 / 31; }
+                else { want[0] = (sp >> 16) & 255; want[1] = (sp >> 8) & 255; want[2] = sp & 255; }
+                int *e = &cur[(size_t)(x + 1) * 3], *n = &next[(size_t)(x + 1) * 3];
+                for (int k = 0; k < 3; k++) want[k] = std::min(255, std::max(0, want[k] + (e[k] + (e[k] >= 0 ? 8 : -8)) / 16));
+                int dp = inv[(want[0] >> 3) << 10 | (want[1] >> 3) << 5 | want[2] >> 3];
+                for (int k = 0; k < 3; k++) {
+                    int err = want[k] - pal[dp][k];
+                    e[step + k] += err * 7;
+                    n[-step + k] += err * 3;
+                    n[k] += err * 5;
+                    n[step + k] += err;
+                }
+                put_pixel(dst, c.left + x - dst.bounds.left, y - dst.bounds.top, (uint32_t)dp);
+            }
+            std::swap(cur, next);
+        }
+        return;
     }
     uint32_t allones = dst.depth >= 32 ? 0xFFFFFF : (1u << dst.depth) - 1;
     uint32_t dst_bk = rgb_to_pixel(dst, bkc), dst_fg = rgb_to_pixel(dst, fgc);

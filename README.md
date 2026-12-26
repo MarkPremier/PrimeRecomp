@@ -223,6 +223,53 @@ items as each tick left them (read with the tick's own state before its frame is
 drawn), when an item matches across both ticks and hasn't jumped, as Aleph One
 does: raising, lowering, recoil and the bob move every frame.
 
+**Drawing speed.** Nearly all of a frame went into the texture mapper's line
+functions and table builders (0x103B490-0x103E793): lifted plainly, every
+register is a field of `PPCContext` that each pixel store might alias. They are
+leaves whose loops end by themselves, so `localise` in `recomp.py` emits them
+with registers in local variables, no interrupt checks, and their TOC globals
+read once: 17.5 ms to 3.1 ms a view at 3438x1440. The 15 functions that draw a
+polygon's lines then go through `pt_lines` (`runtime/src/lines.cpp`): lines of
+one polygon are independent, so big polygons are cut into runs of equal pixels
+drawn by the same function on up to 8 threads (`threads`), polygon after
+polygon: about 1 ms. `PT_BENCH=tick` draws the view in 32 directions from that
+world tick, on one thread and on several, reports the median times, compares
+checksums of every picture and exits (3 if any differ); configured with
+`-DPT_PLAIN_LEAVES=ON` it compares with the plainly lifted functions too.
+
+**Controls.** The keyboard dialog's Layout menu (MENU 2005) has five layouts, a
+separator and Custom; "Modern (WASD)" replaces the separator, which the game
+then takes for layout 5: hooks on `set_default_keys` and `find_key_setup` supply
+and recognise it, and a patch lets `configure_key_setup` choose it. A hook on
+`default_input_preferences`, which runs when no controls are saved, starts with
+it and mouse look unless `controls = original`.
+
+**Smooth Textures** (`smooth_textures`, a checkbox; `lines.cpp`). The mapper takes
+one texel a pixel, so distant floors and walls broke into grain. For solid
+textures at 16 and 32 bits `pt_lines` works out each line's step in the texture
+along it and to the next line (rows: from the neighbouring row's table entry;
+columns: from the neighbouring columns' texture pointers) and, where a step passes
+half a texel, averages up to 64 shaded samples spread over the pixel's footprint.
+Below that, nearer to you, each pixel is blended from the four texels round it
+(`smooth_close = 0` sends those lines to the game's own function instead, so near
+surfaces keep their hard squares). Textures may be 128 or 64 texels a side.
+See-through walls, sprites and the sky are not smoothed.
+
+**Pausing.** Escape sends the game's Command-P (`pause_key` in `host.cpp`) while
+play is on or paused, and Q, while paused, its Command-Q; in dialogs, menus and
+movies they are plain keys. `pause_game` darkens the view, which frames between
+ticks then drew over: `world_shaded` stops them, and the darken hook adds the
+message.
+
+**Movies** are enlarged to the size they are shown at with a Catmull-Rom filter
+(`smooth_movies`), and the host scales the screen linearly while one plays. The
+window is hidden until `initialize_screen` has the saved Window Size, so a
+full-screen game covers the monitor from the intro on.
+
+**Dithering.** `ditherCopy` (transfer mode + 64) from direct colour to 256
+diffuses the error over the neighbouring pixels (`qd_blit.cpp`); the movies are
+drawn with it, and 256 colours is what a new copy starts in.
+
 **Widescreen** (`runtime/src/widescreen.cpp`). The Mac screen stays 640x480;
 the host presents extra columns either side (`widescreen`: the monitor's shape
 by default, at most 1280 wide, 2.67:1, which fills 21:9 monitors; the
@@ -264,10 +311,25 @@ The shrunk copy on the Mac screen is only seen under a dialog, so
 and `darken`/`blackout_world_window` refresh it first. At 3438x1440 this costs
 about 2 ms a frame besides drawing (7 ms before). In the game it is chosen from
 Window Size: `patch_menu` (`dialogs.cpp`) appends "Full Screen 1080p" and
-"Full Screen 1440p" to MENU 2001 (the pop-up is widened 25 pixels for them).
+"Full Screen 1440p" and "Full Screen 4K" (2160 lines) to MENU 2001 (the pop-up is
+widened 25 pixels for them). A pixel map's rows hold at most 0x3FFF bytes, 4095
+pixels at 32 bits, so a wider view gets fewer lines instead (4087x1712 at 2.39:1).
+A sprite's edges are pinned to +-32767, but `texture_rectangle` cut its width and
+height to 16 bits: something in the player's face from 1440 lines on came out
+negative and was drawn through row addresses far outside the table (flicker, then a
+crash). Patches keep those differences in 32 bits, and `pt_lines` leaves out, and
+logs, any line that would reach outside the picture. `PT_SPRITE_SCALE=N` draws
+sprites N times as big to test this.
 The game only sees Full Screen: `GetControlValue` on that pop-up reads 1 for
 them and the game's `SetControlValue(1)` shows the one in use; the choice is
 saved as `hires` on OK and dropped on Cancel, like the checkboxes.
+
+An object's own edges on the screen are 16 bits too, and `build_render_object`
+stored them unchecked: something beside the player and almost level with them
+wrapped round and flashed across the view for a frame. `LIMITS` in `recomp.py`
+keeps registers within 16 bits before such stores (`PT_NO_LIMIT16=1`: as it was).
+`PT_CAMERA="x y z polygon yaw pitch"` looks from a fixed place, and
+`PT_CAMERA_SPIN=1` turns it, one angle a tick.
 
 Mouse look reads raw motion
 (`SDL_HINT_MOUSE_RELATIVE_SCALING` 0) scaled by the monitor height / 480, so
@@ -276,7 +338,7 @@ the turning speed no longer depends on the window size.
 **Options** live in `primetarget.ini` beside the exe (written, commented out,
 on first run; `runtime/src/settings.cpp`); an environment variable `PT_` +
 the key in capitals overrides each: `mouse_speed` (default 1), `mouse_invert`,
-`mouse_lock_y` (the mouse only turns), `original_mouse`, `interpolate`, `vsync`, `fullscreen`
+`mouse_lock_y` (the mouse only turns), `original_mouse`, `controls`, `threads`, `interpolate`, `vsync`, `fullscreen`
 (default 1), `max_fps` (default: the display's), `widescreen`, `hires`, `scale`, `mouse_grab`.
 
 **Direct-colour fades.** At 16/32 bits the game fades (the red flash when hurt,

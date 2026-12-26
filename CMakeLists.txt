@@ -29,6 +29,12 @@ target_link_libraries(primetarget PRIVATE SDL2::SDL2 winmm dwmapi)
 add_custom_command(TARGET primetarget POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:primetarget>)
 
+# checking builds: the hot leaf functions as lifted plainly too, for PT_BENCH to compare with
+option(PT_PLAIN_LEAVES "Keep the plainly lifted hot functions for PT_BENCH to check against" OFF)
+if(PT_PLAIN_LEAVES)
+    target_compile_definitions(primetarget PRIVATE PT_PLAIN_LEAVES)
+endif()
+
 if(MSVC)
     target_compile_options(primetarget PRIVATE /W3 /utf-8 /bigobj)
     target_compile_definitions(primetarget PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

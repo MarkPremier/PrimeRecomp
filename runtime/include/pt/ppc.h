@@ -124,6 +124,24 @@ static inline uint32_t sraw(PPCContext *c, uint32_t v, uint32_t n) {
     return r;
 }
 
+/* ---- for the hot leaves whose registers are locals (tools/recomp.py, localise) ---- */
+static inline uint8_t  ld8m(const uint8_t *m, uint32_t a)  { return m[a]; }
+static inline uint16_t ld16m(const uint8_t *m, uint32_t a) { uint16_t v; memcpy(&v, m + a, 2); return PT_BSWAP16(v); }
+static inline uint32_t ld32m(const uint8_t *m, uint32_t a) { uint32_t v; memcpy(&v, m + a, 4); return PT_BSWAP32(v); }
+static inline void st8m(uint8_t *m, uint32_t a, uint32_t v)  { m[a] = (uint8_t)v; }
+static inline void st16m(uint8_t *m, uint32_t a, uint32_t v) { uint16_t x = PT_BSWAP16((uint16_t)v); memcpy(m + a, &x, 2); }
+static inline void st32m(uint8_t *m, uint32_t a, uint32_t v) { uint32_t x = PT_BSWAP32(v); memcpy(m + a, &x, 4); }
+static inline uint32_t ptl_sraw(uint32_t *ca, uint32_t v, uint32_t n) {
+    n &= 63;
+    if (n >= 32) { *ca = (v >> 31); return (int32_t)v < 0 ? 0xFFFFFFFFu : 0; }
+    *ca = ((int32_t)v < 0) && n && (v & ((1u << n) - 1));
+    return (uint32_t)((int32_t)v >> n);
+}
+#define PTL_CR_signed(f, a, b) do { int32_t a_ = (int32_t)(a), b_ = (int32_t)(b); \
+    cr##f##_lt = a_ < b_; cr##f##_gt = a_ > b_; cr##f##_eq = a_ == b_; } while (0)
+#define PTL_CR_unsigned(f, a, b) do { uint32_t a_ = (uint32_t)(a), b_ = (uint32_t)(b); \
+    cr##f##_lt = a_ < b_; cr##f##_gt = a_ > b_; cr##f##_eq = a_ == b_; } while (0)
+
 /* fctiw/fctiwz: saturating conversion; result lands in the low word of the FPR */
 static inline double fctiw_bits(double d, int truncate) {
     int32_t r;

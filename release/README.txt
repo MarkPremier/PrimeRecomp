@@ -35,30 +35,35 @@ Settings and saved games stay in the program's folder ("user" and "game").
 CONTROLS
 --------
 
-The game starts with Marathon's "Standard" keypad layout (the CD's Read Me
-mentions "PC Doom" keys, but the program ships set to Standard):
+A new player starts with a modern layout and mouse look:
 
-    Keypad 8 / 5        forward / backward
-    Keypad 4 / 6        turn left / right
-    X / C               slide left / right
-    A / Z               jump / crouch
-    Control             fire
-    Space               action (doors, switches, buttons)
-    Tab                 overhead map (+ and - zoom it)
+    Mouse               turn and look; left button fires
+    W / S               forward / backward
+    A / D               slide left / right
+    Space / Control     jump / crouch
+    E                   action (doors, switches, buttons)
     Shift               run; under water, swim up (hold it, and move
                         forward to climb out at the edge)
-    Left Alt            sidestep (hold while turning)
-    Right Alt           look (hold while moving)
-    Keypad - / +        look up / down; Enter looks ahead
-    Keypad 7 9 1 3      look up-left, up-right, down-left, down-right
-    S / D               glance left / right
+    F                   fire (as the mouse button)
+    Z / X               glance left / right
+    Tab                 overhead map (+ and - zoom it)
+    Arrow keys          turn, look up / down
     0 - 9               choose weapon
     Return              use the current inventory item
     \                   show inventory items; [ and ] select previous / next
     F1 - F12            shortcuts to the preferences
+    Escape              pause / carry on; while paused, Q ends the game
+                        (it asks first)
 
-Preferences > Controls > Configure Keyboard changes any of them (its Layout
-menu has the alternatives), and Preferences > Controls turns on mouse control.
+Preferences > Controls > Configure Keyboard changes any of them. Its Layout
+menu has this one, "Modern (WASD)", and the original game's five: "Standard" is
+the one the Mac version started with (Marathon's keypad layout: keypad 8 5 4 6
+move and turn, X C slide, A Z jump and crouch, Space action, Control fires).
+Preferences > Controls also turns the mouse on and off.
+
+If you played an earlier beta your own controls are kept; choose the layout
+there to change to it. To start a fresh copy the way the Mac did, set
+controls = original in primetarget.ini before the first game.
 
 Mac keys: Left Alt is the Command key; Right Alt or the Windows key is
 Option. Alt+Enter toggles full screen.
@@ -104,13 +109,20 @@ Screen" and "100%" at high resolution; the widest is about 2.67:1, so 21:9
 ultrawide monitors are filled (wider ones keep bars). Preferences > Graphics > Widescreen
 switches between this and the original 4:3 (widescreen in primetarget.ini).
 
+Smooth Textures (Preferences > Graphics, in Thousands or Millions of colours)
+averages floors and walls in the distance, which were grainy and full of broken
+lines, and blends them up close, where they were hard squares. Untick it for the
+original, or set smooth_close = 0 to keep only the near squares.
+
 High resolution (experimental): Preferences > Graphics > Window Size has
-"Full Screen 1080p" and "Full Screen 1440p" after the original sizes. They
-draw the 3D view at that many lines, as wide as the view's shape (2560 or so
-across at 1440 on a 16:9 monitor), instead of the original 480 lines scaled
-up. Detail must be "High Resolution". Everything else (menus, dialogs, the
-picture's framing and field of view) is the same as plain Full Screen; it
-costs frame rate, since the game draws every pixel itself.
+"Full Screen 1080p", "Full Screen 1440p" and "Full Screen 4K" after the
+original sizes; pick the one that matches your monitor. They draw the 3D view
+at that many lines (4K: 2160, or about 1700 on a 21:9 monitor), as wide as the
+view's shape (2560 or so across at 1440 on a 16:9 monitor), instead of the
+original 480 lines scaled up. Detail must be "High Resolution". Everything else (menus, dialogs, the
+picture's framing and field of view) is the same as plain Full Screen. The
+game draws every pixel itself, sharing the work out over your processor's
+cores. If it isn't smooth enough, try smooth_close = 0 (below) or a smaller size.
 
 
 OPTIONS
@@ -123,6 +135,7 @@ of a line to change that option:
     mouse_invert = 1        pushing the mouse forward looks down
     mouse_lock_y = 1        the mouse only turns left and right; look up and
                             down with the keys
+    controls = original     start a fresh copy with the Mac's own controls
     original_mouse = 1      the original game's key-press mouse
     interpolate = 0         the original 30 frames per second (also the
                             Smooth Motion checkbox in Preferences > Graphics)
@@ -133,7 +146,11 @@ of a line to change that option:
     widescreen = 0          the original 4:3 view (or a shape, e.g. 16:9;
                             default: the monitor's)
     hires = 1080            the high-resolution 3D view (also Window Size
-                            "Full Screen 1080p" / "1440p"; 0: the original)
+                            "Full Screen 1080p" / "1440p" / "4K"; 0: the original)
+    smooth_textures = 0     distant floors and walls as grainy as on the Mac
+    smooth_close = 0        floors and walls near you in crisp squares
+    smooth_movies = 0       the movies enlarged in blocks, as on the Mac
+    threads = 1             draw on one processor core (default: up to 8)
     scale = 3               a bigger window (480 lines times this; default 2)
     mouse_grab = 0          let the pointer leave the window
     fullscreen = 1          start filling the monitor
@@ -162,7 +179,6 @@ KNOWN GAPS
 - "Hardware Acceleration" stays greyed out, as on most Macs of the time (it
   needed one specific video chip and drew the same picture as Thousands of
   colours).
-- Movies use the 256-colour palette by nearest colour, without dithering.
 
 
 PROBLEMS

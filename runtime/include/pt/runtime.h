@@ -31,7 +31,13 @@ bool interpolation_enabled();
 void set_interpolation(bool on);
 bool smooth_weapon_enabled();   /* Smooth Weapon: the weapon in hand blended between ticks too */
 void set_smooth_weapon(bool on);
+bool smooth_textures_enabled();   /* Smooth Textures: distant floors and walls averaged (lines.cpp) */
+void set_smooth_textures(bool on);
+void lines_smooth(int on);        /* the same for now, not saved (PT_BENCH) */
+int lines_threads(int n);   /* threads drawing big polygons (lines.cpp): 1 none, 0 automatic, -1 just ask */
 void init_widescreen();   /* widescreen.cpp: the host shows the widened 3D view beside the screen */
+extern bool world_shaded;       /* the game darkened the view (paused, or a dialog over it) */
+void world_drawn();             /* a tick's picture is drawn: play goes on */
 bool widescreen_enabled();
 void set_widescreen(bool on);
 int hires_lines();              /* the hires option: the 3D view's height in Full Screen, 0 = the original 480 */
